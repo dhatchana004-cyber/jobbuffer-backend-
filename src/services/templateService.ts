@@ -528,7 +528,7 @@ class TemplateService {
       result = result.filter((l) => l.status === filter.status);
     }
     if (filter?.companyId) {
-      result = result.filter((l) => !l.companyId || l.companyId === filter.companyId);
+      result = result.filter((l) => Boolean(l.companyId) && l.companyId === filter.companyId && l.templateCode !== 'REGISTRATION_OTP');
     }
     if (filter?.search) {
       const s = filter.search.toLowerCase();

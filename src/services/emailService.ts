@@ -600,7 +600,8 @@ export const sendAnnouncementEmail = async (
   name: string,
   subject: string,
   bodyText: string,
-  customReplyTo?: string
+  customReplyTo?: string,
+  companyId?: string
 ): Promise<{ success: boolean; error?: string }> => {
   const fromAddress = process.env.SMTP_FROM || 'career@tridinsoftware.com';
   const fromName = getSenderName(undefined, 'JoBuffer Platform Admin');
@@ -630,6 +631,7 @@ export const sendAnnouncementEmail = async (
       subject,
       bodySnippet: bodyText.substring(0, 80),
       templateCode: 'ANNOUNCEMENT',
+      companyId: companyId || null,
       status: 'DELIVERED',
       channel: 'EMAIL'
     });
@@ -644,6 +646,7 @@ export const sendAnnouncementEmail = async (
       subject,
       bodySnippet: bodyText.substring(0, 80),
       templateCode: 'ANNOUNCEMENT',
+      companyId: companyId || null,
       status: 'FAILED',
       channel: 'EMAIL',
       error: error?.message

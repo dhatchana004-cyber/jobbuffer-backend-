@@ -1745,9 +1745,11 @@ export const testSendRecruiterEmailTemplate = async (req: any, res: Response) =>
       );
       result = await sendAnnouncementEmail(
         emailToSend,
+        recruiterName,
         rendered.subject || 'Sample Preview',
         rendered.body || 'Preview Body',
-        companyName
+        undefined,
+        companyId
       );
     }
 
