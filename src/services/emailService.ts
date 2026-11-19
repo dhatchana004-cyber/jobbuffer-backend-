@@ -23,6 +23,19 @@ const transporter = nodemailer.createTransport({
 const FRONTEND_URL = process.env.FRONTEND_URL || 'https://jobuffer.com';
 
 /**
+ * Safely resolves the sender display name, guaranteeing that any legacy
+ * "ORASSYS" or "Orassys" string from environment variables or templates
+ * is replaced with the official platform branding "JoBuffer".
+ */
+export function getSenderName(override?: string, fallback: string = 'JoBuffer Careers'): string {
+  const raw = (override || process.env.SMTP_FROM_NAME || fallback).trim();
+  if (/orassys/i.test(raw)) {
+    return raw.replace(/orassys/gi, 'JoBuffer');
+  }
+  return raw;
+}
+
+/**
  * Modern HTML wrapper that produces a clean, high-conversion email design
  */
 function wrapInBrandedLayout(
@@ -31,6 +44,7 @@ function wrapInBrandedLayout(
   companyName: string = 'JoBuffer',
   actionButton?: { text: string; url: string }
 ): string {
+  const safeCompanyName = getSenderName(companyName, 'JoBuffer');
   const paragraphs = bodyText
     .split('\n\n')
     .map(p => {
@@ -65,7 +79,7 @@ function wrapInBrandedLayout(
       <table width="100%" border="0" cellpadding="0" cellspacing="0">
         <tr>
           <td>
-            <h1 style="color: #ffffff; margin: 0; font-size: 20px; font-weight: 800; letter-spacing: 0.5px;">${companyName}</h1>
+            <h1 style="color: #ffffff; margin: 0; font-size: 20px; font-weight: 800; letter-spacing: 0.5px;">${safeCompanyName}</h1>
             <p style="color: #94A3B8; font-size: 11px; margin: 3px 0 0 0; text-transform: uppercase; letter-spacing: 1px;">Careers & Talent Pipeline</p>
           </td>
           <td align="right">
@@ -86,7 +100,7 @@ function wrapInBrandedLayout(
     <!-- Footer -->
     <div style="background-color: #F1F5F9; padding: 20px 32px; text-align: center; border-top: 1px solid #E2E8F0; font-size: 11px; color: #64748B;">
       <p style="margin: 0 0 6px 0; font-weight: 500;">
-        This is an official candidate notification from ${companyName}.
+        This is an official candidate notification from ${safeCompanyName}.
       </p>
       <p style="margin: 0; color: #94A3B8;">
         Delivered via JoBuffer Recruitment Platform &copy; ${new Date().getFullYear()}
@@ -108,7 +122,7 @@ export const sendOtpEmail = async (
   otp: string
 ): Promise<{ success: boolean; error?: string }> => {
   const fromAddress = process.env.SMTP_FROM || 'career@tridinsoftware.com';
-  const fromName = process.env.SMTP_FROM_NAME || 'JoBuffer Careers';
+  const fromName = getSenderName(undefined, 'JoBuffer Careers');
 
   const { subject, body } = templateService.render('REGISTRATION_OTP', {
     candidate_name: name || 'User',
@@ -193,7 +207,7 @@ export const sendApplicationReceivedEmail = async (
   companyId?: string
 ): Promise<{ success: boolean; error?: string }> => {
   const fromAddress = process.env.SMTP_FROM || 'career@tridinsoftware.com';
-  const fromName = companyName || 'JoBuffer Careers';
+  const fromName = getSenderName(companyName, 'JoBuffer Careers');
 
   const firstName = (candidateName || 'Candidate').split(' ')[0];
   const { subject, body, customReplyTo, replyTo } = templateService.render(
@@ -268,7 +282,7 @@ export const sendShortlistEmail = async (
   companyId?: string
 ): Promise<{ success: boolean; error?: string }> => {
   const fromAddress = process.env.SMTP_FROM || 'career@tridinsoftware.com';
-  const fromName = companyName || 'JoBuffer Careers';
+  const fromName = getSenderName(companyName, 'JoBuffer Careers');
 
   const { subject, body, customReplyTo, replyTo } = templateService.render(
     'SHORTLISTED',
@@ -342,7 +356,7 @@ export const sendRejectionEmail = async (
   companyId?: string
 ): Promise<{ success: boolean; error?: string }> => {
   const fromAddress = process.env.SMTP_FROM || 'career@tridinsoftware.com';
-  const fromName = companyName || 'JoBuffer Careers';
+  const fromName = getSenderName(companyName, 'JoBuffer Careers');
 
   const { subject, body, customReplyTo, replyTo } = templateService.render(
     'REJECTED',
@@ -420,7 +434,7 @@ export const sendInterviewReminderEmail = async (
   companyId?: string
 ): Promise<{ success: boolean; error?: string }> => {
   const fromAddress = process.env.SMTP_FROM || 'career@tridinsoftware.com';
-  const fromName = companyName || 'JoBuffer Careers';
+  const fromName = getSenderName(companyName, 'JoBuffer Careers');
 
   const scheduledDate = new Date(interview.scheduledAt);
   const dateFormatted = scheduledDate.toLocaleDateString('en-US', {
@@ -517,7 +531,7 @@ export const sendJobOfferEmail = async (
   companyId?: string
 ): Promise<{ success: boolean; error?: string }> => {
   const fromAddress = process.env.SMTP_FROM || 'career@tridinsoftware.com';
-  const fromName = companyName || 'JoBuffer Careers';
+  const fromName = getSenderName(companyName, 'JoBuffer Careers');
 
   const user_first_name = (recruiterName || 'Hiring').split(' ')[0];
 
@@ -589,7 +603,7 @@ export const sendAnnouncementEmail = async (
   customReplyTo?: string
 ): Promise<{ success: boolean; error?: string }> => {
   const fromAddress = process.env.SMTP_FROM || 'career@tridinsoftware.com';
-  const fromName = process.env.SMTP_FROM_NAME || 'JoBuffer Platform Admin';
+  const fromName = getSenderName(undefined, 'JoBuffer Platform Admin');
 
   const html = wrapInBrandedLayout(
     subject,
