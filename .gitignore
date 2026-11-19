@@ -10,4 +10,6 @@ uploads/*
 .payment-orders.json
 .subscription-payments.json
 .jobvetta-cache.json
+.email-logs.json
+.otp-cache.json
 
