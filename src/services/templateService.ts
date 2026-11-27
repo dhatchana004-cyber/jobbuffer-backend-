@@ -299,8 +299,9 @@ class TemplateService {
         for (const [k, v] of Object.entries(data)) {
           const tpl = v as EmailTemplateData;
           if (tpl) {
-            tpl.subject = this.cleanCorruptedText(tpl.subject);
-            tpl.body = this.cleanCorruptedText(tpl.body);
+            const fallback = DEFAULT_TEMPLATES[k];
+            tpl.subject = this.cleanCorruptedText(tpl.subject || fallback?.subject || '');
+            tpl.body = this.cleanCorruptedText(tpl.body || fallback?.body || '');
             this.templates.set(k, tpl);
           }
         }
@@ -395,7 +396,7 @@ class TemplateService {
   }
 
   /**
-   * Get all recruitment templates customized for a specific company
+   * Get all recruitment templates customized for a specific company (including custom created templates)
    */
   public getCompanyTemplates(companyId?: string | null, companyName?: string | null): EmailTemplateData[] {
     const hiringCodes = [
@@ -407,29 +408,40 @@ class TemplateService {
       'INVITATION'
     ];
 
-    return hiringCodes.map((code) => {
+    const builtIns = hiringCodes.map((code) => {
       if (companyId) {
         const companyKey = `${companyId}:${code}`;
         const existing = this.templates.get(companyKey);
         if (existing) return existing;
       }
 
-      // Check if global template exists
-      const globalTpl = this.templates.get(code);
-      if (globalTpl) return globalTpl;
-
-      // Clone from default
-      const def = DEFAULT_TEMPLATES[code];
+      const def = DEFAULT_TEMPLATES[code] || this.templates.get(code);
       return {
         ...def,
         companyId: companyId || null,
         body: companyName ? def.body.split('{company_name}').join(companyName) : def.body
       };
     });
+
+    // Include any custom templates created specifically by this company
+    const customTemplates: EmailTemplateData[] = [];
+    if (companyId) {
+      const prefix = `${companyId}:`;
+      for (const [key, tpl] of this.templates.entries()) {
+        if (key.startsWith(prefix)) {
+          const baseCode = key.slice(prefix.length);
+          if (!hiringCodes.includes(baseCode) && baseCode !== 'REGISTRATION_OTP' && baseCode !== 'ANNOUNCEMENT') {
+            customTemplates.push(tpl);
+          }
+        }
+      }
+    }
+
+    return [...builtIns, ...customTemplates];
   }
 
   /**
-   * Update or customize a template specifically for a company
+   * Update or customize a template strictly scoped to a company
    */
   public updateCompanyTemplate(
     companyId: string,
@@ -449,15 +461,84 @@ class TemplateService {
     };
 
     this.templates.set(companyKey, updated);
-    // Also save under base code so any fallback render uses this customized template!
-    this.templates.set(code, updated);
     for (const key of additionalKeys) {
-      if (key) {
+      if (key && key !== companyId) {
         this.templates.set(`${key}:${code}`, updated);
       }
     }
     this.saveTemplates();
     return updated;
+  }
+
+  /**
+   * Create a new custom email template for a specific company
+   */
+  public createCompanyTemplate(
+    companyId: string,
+    data: {
+      name: string;
+      subject: string;
+      body: string;
+      language?: string;
+      customReplyTo?: boolean;
+      replyTo?: string;
+    }
+  ): EmailTemplateData {
+    const slug = (data.name || 'CUSTOM')
+      .toUpperCase()
+      .replace(/[^A-Z0-9]+/g, '_')
+      .replace(/^_+|_+$/g, '')
+      .slice(0, 32);
+    const code = `CUSTOM_${slug || 'TEMPLATE'}_${Date.now().toString(36).toUpperCase()}`;
+
+    const created: EmailTemplateData = {
+      code,
+      name: data.name.trim(),
+      subject: data.subject,
+      body: data.body,
+      language: data.language || 'English (English)',
+      category: 'ANNOUNCEMENT',
+      customReplyTo: Boolean(data.customReplyTo),
+      replyTo: data.replyTo || '',
+      variables: [
+        '{candidate_name}',
+        '{job_title}',
+        '{company_name}',
+        '{interview_url}',
+        '{interview_date}',
+        '{interview_time}',
+        '{user_first_name}',
+        '{user_last_name}',
+        '{action_url}'
+      ],
+      companyId,
+      updatedAt: new Date().toISOString()
+    };
+
+    this.templates.set(`${companyId}:${code}`, created);
+    this.saveTemplates();
+    return created;
+  }
+
+  /**
+   * Delete a custom template or reset a customized default template for a company
+   */
+  public deleteCompanyTemplate(
+    companyId: string,
+    code: string,
+    additionalKeys: string[] = []
+  ): { deleted: boolean; resetToDefault: boolean } {
+    const isBuiltIn = Boolean(DEFAULT_TEMPLATES[code]);
+    let removed = this.templates.delete(`${companyId}:${code}`);
+    for (const key of additionalKeys) {
+      if (key && this.templates.delete(`${key}:${code}`)) {
+        removed = true;
+      }
+    }
+    if (removed) {
+      this.saveTemplates();
+    }
+    return { deleted: !isBuiltIn && removed, resetToDefault: isBuiltIn };
   }
 
   /**

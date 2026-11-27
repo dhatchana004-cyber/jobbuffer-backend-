@@ -21,8 +21,8 @@ router.get('/', async (req, res) => {
       search, 
       location, 
       source = 'ALL', 
-      days = 30, 
-      limit = 250,
+      days = 60, 
+      limit = 1000,
       refresh,
       urgent
     } = req.query;
@@ -91,8 +91,8 @@ router.get('/', async (req, res) => {
         const jvResult = await jobvettaService.searchJobs({
           q: queryText,
           location: locationText,
-          days: Number(days) || 30,
-          limit: Number(limit) || 250,
+          days: Number(days) || 60,
+          limit: Number(limit) || 1000,
           forceRefresh
         });
         externalJobs = jvResult.jobs;
@@ -116,10 +116,16 @@ router.get('/', async (req, res) => {
       return true;
     });
 
-    // Response includes caching metadata headers
-    res.setHeader('X-Cache-Engine', 'Jobvetta-Cache-v1');
+    const stats = jobvettaService.getStats();
+
+    // Response includes caching & daily sync metadata headers
+    res.setHeader('X-Cache-Engine', 'Jobvetta-Cache-v2-DailySync');
     res.setHeader('X-Cache-TTL', '1800'); // 30 minutes in seconds
     res.setHeader('X-From-Cache', String(cacheMeta.fromCache));
+    res.setHeader('X-Catalog-Total', String(stats.totalCatalogJobs));
+    if (stats.lastSyncedAt) {
+      res.setHeader('X-Last-Synced', stats.lastSyncedAt);
+    }
 
     return res.status(200).json(combined);
   } catch (error) {
@@ -130,29 +136,35 @@ router.get('/', async (req, res) => {
 
 /**
  * 2. GET /api/jobs/jobvetta
- * Dedicated Jobvetta endpoint with explicit cache and rate-limit metadata
+ * Dedicated Jobvetta endpoint with explicit cache, daily sync, and rate-limit metadata
  */
 router.get('/jobvetta', async (req, res) => {
   try {
-    const { q, location, days = 30, limit = 250, refresh } = req.query;
+    const { q, location, days = 60, limit = 1000, refresh } = req.query;
     const forceRefresh = refresh === 'true' || refresh === '1';
 
     const result = await jobvettaService.searchJobs({
       q: q as string,
       location: location as string,
-      days: Number(days) || 30,
-      limit: Number(limit) || 250,
+      days: Number(days) || 60,
+      limit: Number(limit) || 1000,
       forceRefresh
     });
+
+    const stats = jobvettaService.getStats();
 
     return res.status(200).json({
       success: true,
       data: result.jobs,
       meta: {
         total: result.totalCount,
+        totalCatalogJobs: stats.totalCatalogJobs,
         fromCache: result.fromCache,
         ttlMinutes: 30,
         rateLimitRemaining: result.rateLimitRemaining,
+        lastSyncedAt: stats.lastSyncedAt,
+        nextSyncAt: stats.nextSyncAt,
+        syncCycleCount: stats.syncCycleCount,
         timestamp: new Date().toISOString()
       }
     });
@@ -164,19 +176,39 @@ router.get('/jobvetta', async (req, res) => {
 
 /**
  * 3. GET /api/jobs/jobvetta/cache-status
- * Monitoring endpoint displaying 30-min cache health, rate limits, and cleanup telemetry
+ * Monitoring endpoint displaying cache health, 1-day sync status, rate limits, and cleanup telemetry
  */
 router.get('/jobvetta/cache-status', (req, res) => {
   const stats = jobvettaService.getStats();
   return res.status(200).json({
     status: 'healthy',
-    cachingStrategy: 'In-Memory + Disk Persisted (30m TTL)',
+    cachingStrategy: 'In-Memory + Persistent 1-Day Cumulative Catalog + Disk Cache',
     ...stats
   });
 });
 
 /**
- * 4. POST /api/jobs/jobvetta/cleanup
+ * 4. POST /api/jobs/jobvetta/sync
+ * Trigger Jobvetta daily cumulative job sync (appends new jobs without wiping old ones)
+ */
+router.post('/jobvetta/sync', async (req, res) => {
+  try {
+    const dueOnly = req.query.dueOnly === 'true' || req.query.dueOnly === '1';
+    const syncResult = await jobvettaService.syncDailyJobs(!dueOnly);
+    return res.status(200).json({
+      message: syncResult.synced
+        ? `Jobvetta daily sync completed (+${syncResult.addedCount} jobs added).`
+        : syncResult.reason,
+      ...syncResult
+    });
+  } catch (error: any) {
+    console.error('Error triggering Jobvetta daily sync:', error);
+    return res.status(500).json({ message: 'Failed to sync Jobvetta jobs', error: error?.message });
+  }
+});
+
+/**
+ * 5. POST /api/jobs/jobvetta/cleanup
  * Trigger automatic cache cleanup & freshness pruning
  */
 router.post('/jobvetta/cleanup', (req, res) => {

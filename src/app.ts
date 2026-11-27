@@ -1,3 +1,4 @@
+import './env';
 import express, { Request, Response, NextFunction } from 'express';
 import cors from 'cors';
 import helmet from 'helmet';
@@ -15,8 +16,6 @@ import paymentRoutes from './routes/paymentRoutes';
 import { errorHandler } from './middleware/errorHandler';
 
 import path from 'path';
-import dotenv from 'dotenv';
-dotenv.config({ path: path.resolve(__dirname, '../.env') });
 import fs from 'fs';
 import { PrismaClient } from '@prisma/client';
 

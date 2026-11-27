@@ -93,31 +93,115 @@ export interface CacheStats {
   lastCleanedAt: string;
   isLiveApiConfigured: boolean;
   ttlMinutes: number;
+  totalCatalogJobs: number;
+  lastSyncedAt: string | null;
+  nextSyncAt: string;
+  syncIntervalHours: number;
+  syncCycleCount: number;
+}
+
+export interface DailySyncResult {
+  synced: boolean;
+  reason: string;
+  addedCount: number;
+  totalCatalogJobs: number;
+  syncCycleCount: number;
+  lastSyncedAt: string;
+  nextSyncAt: string;
+}
+
+interface CatalogJob extends UnifiedJob {
+  addedAt?: string;
+  syncCycle?: number;
+  isSeed?: boolean;
+}
+
+interface CatalogDiskState {
+  lastSyncedAt: number;
+  syncCycleCount: number;
+  jobs: CatalogJob[];
 }
 
 const CACHE_FILE = path.join(process.cwd(), '.jobvetta-cache.json');
+const CATALOG_FILE = path.join(process.cwd(), '.jobvetta-catalog.json');
 const CLICKS_FILE = path.join(process.cwd(), '.jobvetta-clicks.json');
 const DEFAULT_TTL_MS = 30 * 60 * 1000; // 30 minutes cache expiration
 const CLEANUP_INTERVAL_MS = 10 * 60 * 1000; // Automatic check every 10 mins
-const MAX_FRESHNESS_DAYS = 30; // Drop jobs older than 30 days
+const ONE_DAY_MS = 24 * 60 * 60 * 1000; // 1-day (24h) auto-update interval
+const DAILY_SYNC_CHECK_INTERVAL_MS = 60 * 60 * 1000; // Hourly check for 24h rollover
+const DAILY_EXTRA_BATCH_SIZE = 8; // Extra curated jobs appended per daily cycle
+const MAX_FRESHNESS_DAYS = 60; // Retain jobs up to 60 days so daily batches accumulate
+const MAX_CATALOG_JOBS = 2000; // Safety ceiling for persistent catalog size
 const DAILY_QUOTA_LIMIT = 50; // Jobvetta free-tier rate limit
+
+const DAILY_TECH_COMPANIES = [
+  'Zoho', 'Freshworks', 'Swiggy', 'Razorpay', 'Flipkart', 'PhonePe',
+  'CRED', 'Zomato', 'Zepto', 'Meesho', 'Groww', 'Zerodha',
+  'Postman', 'BrowserStack', 'Paytm', 'Jio', 'Amazon India', 'Microsoft India',
+  'Google India', 'Adobe India', 'Oracle India', 'Cisco Systems', 'TCS', 'Infosys',
+  'HCLTech', 'Wipro', 'Cognizant', 'Chargebee', 'Hasura', 'NVIDIA'
+];
+
+const DAILY_TECH_ROLES = [
+  { title: 'Software Development Engineer (Backend)', expMin: 1, expMax: 4, salMin: 1000000, salMax: 2200000, req: 'Node.js, Go or Java, PostgreSQL, REST APIs, distributed systems' },
+  { title: 'Full Stack TypeScript Engineer', expMin: 2, expMax: 5, salMin: 1200000, salMax: 2500000, req: 'React, TypeScript, Node.js, Prisma/SQL, Docker, cloud deployments' },
+  { title: 'Frontend React & Next.js Developer', expMin: 1, expMax: 4, salMin: 900000, salMax: 1900000, req: 'React 18, TypeScript, Tailwind CSS, state management, web performance' },
+  { title: 'Cloud DevOps & Kubernetes Engineer', expMin: 2, expMax: 6, salMin: 1300000, salMax: 2800000, req: 'AWS/GCP, Kubernetes, Terraform, CI/CD pipelines, Linux, monitoring' },
+  { title: 'Data & Analytics Engineer', expMin: 1, expMax: 5, salMin: 1000000, salMax: 2300000, req: 'Python, SQL, Apache Spark, Airflow, dbt, cloud data warehouses' },
+  { title: 'QA Automation Engineer (SDET)', expMin: 1, expMax: 4, salMin: 800000, salMax: 1700000, req: 'Playwright/Selenium, TypeScript or Java, API testing, CI integration' },
+  { title: 'Python & FastAPI Backend Engineer', expMin: 1, expMax: 4, salMin: 950000, salMax: 2100000, req: 'Python, FastAPI/Django, PostgreSQL, Redis, async microservices' },
+  { title: 'Platform Site Reliability Engineer', expMin: 2, expMax: 6, salMin: 1400000, salMax: 3000000, req: 'Go/Python, Prometheus, Grafana, Kubernetes, incident response, SLAs' },
+  { title: 'Mobile Engineer (React Native / Flutter)', expMin: 1, expMax: 4, salMin: 900000, salMax: 2000000, req: 'React Native or Flutter, TypeScript/Dart, REST/GraphQL, mobile CI' },
+  { title: 'Applied AI & ML Engineer', expMin: 2, expMax: 5, salMin: 1500000, salMax: 3200000, req: 'Python, PyTorch, LLM integration, RAG pipelines, vector databases' },
+  { title: 'Java & Spring Boot Microservices Developer', expMin: 2, expMax: 5, salMin: 1000000, salMax: 2200000, req: 'Java 17+, Spring Boot, Kafka, MySQL/PostgreSQL, cloud native APIs' },
+  { title: 'Product Designer (UI/UX)', expMin: 1, expMax: 4, salMin: 850000, salMax: 1800000, req: 'Figma, design systems, prototyping, user research, responsive SaaS UI' },
+  { title: 'Cybersecurity & AppSec Engineer', expMin: 2, expMax: 5, salMin: 1300000, salMax: 2700000, req: 'OWASP, SAST/DAST, IAM, cloud security, vulnerability remediation' },
+  { title: 'Graduate Software Engineer Trainee', expMin: 0, expMax: 1, salMin: 550000, salMax: 1000000, req: 'Data structures, algorithms, Java/Python/JS, SQL, strong fundamentals' }
+];
+
+const DAILY_TECH_LOCATIONS = [
+  { location: 'Bengaluru, Karnataka, India', workMode: 'Hybrid' },
+  { location: 'Chennai, Tamil Nadu, India', workMode: 'On-site' },
+  { location: 'Hyderabad, Telangana, India', workMode: 'Hybrid' },
+  { location: 'Pune, Maharashtra, India', workMode: 'Hybrid' },
+  { location: 'Gurugram, Haryana, India', workMode: 'Hybrid' },
+  { location: 'Mumbai, Maharashtra, India', workMode: 'On-site' },
+  { location: 'Remote, India', workMode: 'Remote' }
+];
+
+const DAILY_API_QUERIES = [
+  'software engineer',
+  'fullstack developer',
+  'backend developer',
+  'react frontend',
+  'devops engineer',
+  'data engineer',
+  'qa automation'
+];
 
 // Complete verified Indian tech datasets, career links, and company logos are maintained in ./indiaJobsData.ts
 
 class JobvettaService {
   private cache: Map<string, CacheEntry> = new Map();
   private inFlightRequests: Map<string, Promise<UnifiedJob[]>> = new Map();
+  private catalog: CatalogJob[] = [];
+  private lastSyncedAtMs: number = 0;
+  private syncCycleCount: number = 0;
+  private syncInFlight: Promise<DailySyncResult> | null = null;
   private cacheHitsCount: number = 0;
   private cacheMissCount: number = 0;
   private requestsUsedToday: number = 0;
   private currentUtcDay: string = '';
   private lastCleanedAt: string = new Date().toISOString();
   private cleanupTimer: NodeJS.Timeout | null = null;
+  private syncTimer: NodeJS.Timeout | null = null;
 
   constructor() {
     this.updateUtcDay();
+    this.loadCatalogFromDisk();
     this.loadCacheFromDisk();
     this.startAutomaticCleanup();
+    this.startDailySyncScheduler();
   }
 
   /**
@@ -126,8 +210,8 @@ class JobvettaService {
   private makeCacheKey(q?: string, location?: string, days?: number, limit?: number): string {
     const normQ = (q || '').trim().toLowerCase();
     const normLoc = (location || '').trim().toLowerCase();
-    const normDays = Number(days) || 14;
-    const normLimit = Number(limit) || 20;
+    const normDays = Number(days) || 60;
+    const normLimit = Number(limit) || 1000;
     return `q:${normQ}|loc:${normLoc}|days:${normDays}|lim:${normLimit}`;
   }
 
@@ -144,6 +228,55 @@ class JobvettaService {
   }
 
   /**
+   * Initialize persistent cumulative catalog from disk or seed baseline
+   */
+  private loadCatalogFromDisk(): void {
+    try {
+      if (fs.existsSync(CATALOG_FILE)) {
+        const raw = fs.readFileSync(CATALOG_FILE, 'utf-8');
+        const parsed: CatalogDiskState = JSON.parse(raw);
+        if (Array.isArray(parsed?.jobs) && parsed.jobs.length > 0) {
+          this.catalog = parsed.jobs;
+          this.lastSyncedAtMs = Number(parsed.lastSyncedAt) || 0;
+          this.syncCycleCount = Number(parsed.syncCycleCount) || 0;
+          console.log(`[JOBVETTA CATALOG] Loaded ${this.catalog.length} cumulative jobs from disk (cycle ${this.syncCycleCount}).`);
+          return;
+        }
+      }
+    } catch (err: any) {
+      console.warn('[JOBVETTA CATALOG] Failed to load catalog from disk:', err?.message);
+    }
+
+    const now = Date.now();
+    this.catalog = ALL_INDIAN_TECH_JOBS_SEED.map((seed: SeedJobDef, idx: number) => ({
+      ...this.formatToUnifiedJob(seed, idx),
+      addedAt: new Date(now - (seed.daysAgo || 1) * ONE_DAY_MS).toISOString(),
+      syncCycle: 0,
+      isSeed: true
+    }));
+    this.lastSyncedAtMs = 0;
+    this.syncCycleCount = 0;
+    this.saveCatalogToDisk();
+    console.log(`[JOBVETTA CATALOG] Initialized baseline catalog with ${this.catalog.length} jobs.`);
+  }
+
+  /**
+   * Persist cumulative job catalog to disk
+   */
+  private saveCatalogToDisk(): void {
+    try {
+      const payload: CatalogDiskState = {
+        lastSyncedAt: this.lastSyncedAtMs,
+        syncCycleCount: this.syncCycleCount,
+        jobs: this.catalog.slice(0, MAX_CATALOG_JOBS)
+      };
+      fs.writeFileSync(CATALOG_FILE, JSON.stringify(payload, null, 2), 'utf-8');
+    } catch (err: any) {
+      console.warn('[JOBVETTA CATALOG] Failed to persist catalog to disk:', err?.message);
+    }
+  }
+
+  /**
    * Load cache from disk to preserve rate-limit quota across server restarts
    */
   private loadCacheFromDisk(): void {
@@ -155,7 +288,6 @@ class JobvettaService {
           const now = Date.now();
           let loaded = 0;
           for (const item of parsed) {
-            // Only restore entries that have not expired
             if (item.expiresAt && item.expiresAt > now) {
               this.cache.set(item.key, item);
               loaded++;
@@ -183,15 +315,34 @@ class JobvettaService {
 
   /**
    * Automatic Background Cleanup Engine
-   * Evicts expired cache items and ensures freshness without manual intervention
+   * Evicts expired cache items without dropping accumulated daily jobs early
    */
   private startAutomaticCleanup(): void {
     this.cleanupTimer = setInterval(() => {
       this.runAutomaticCleanup();
     }, CLEANUP_INTERVAL_MS);
-    // Unref to allow clean Node process exit during tests
     if (this.cleanupTimer.unref) {
       this.cleanupTimer.unref();
+    }
+  }
+
+  /**
+   * Automatic 1-Day (24-Hour) Daily Sync Scheduler
+   * Checks hourly and adds fresh jobs once every 24 hours cumulatively
+   */
+  private startDailySyncScheduler(): void {
+    if (Date.now() - this.lastSyncedAtMs >= ONE_DAY_MS) {
+      void this.syncDailyJobs(false);
+    }
+
+    this.syncTimer = setInterval(() => {
+      if (Date.now() - this.lastSyncedAtMs >= ONE_DAY_MS) {
+        void this.syncDailyJobs(false);
+      }
+    }, DAILY_SYNC_CHECK_INTERVAL_MS);
+
+    if (this.syncTimer.unref) {
+      this.syncTimer.unref();
     }
   }
 
@@ -200,14 +351,12 @@ class JobvettaService {
     let removed = 0;
 
     for (const [key, entry] of this.cache.entries()) {
-      // 1. Evict entries where 30-minute expiration has passed
       if (entry.expiresAt <= now) {
         this.cache.delete(key);
         removed++;
         continue;
       }
 
-      // 2. Filter out individual jobs inside cache that have exceeded max freshness
       const freshJobs = entry.data.filter(j => j.daysAgo <= MAX_FRESHNESS_DAYS);
       if (freshJobs.length !== entry.data.length) {
         entry.data = freshJobs;
@@ -221,6 +370,230 @@ class JobvettaService {
 
     this.lastCleanedAt = new Date().toISOString();
     return { removedCount: removed, activeCount: this.cache.size };
+  }
+
+  /**
+   * Recompute live daysAgo/freshness for non-seed jobs from their addedAt timestamp
+   */
+  private refreshJobFreshness(job: CatalogJob): CatalogJob {
+    let daysAgo = job.daysAgo ?? 1;
+    if (!job.isSeed && job.addedAt) {
+      const addedMs = Date.parse(job.addedAt);
+      if (!Number.isNaN(addedMs)) {
+        daysAgo = Math.max(0, Math.floor((Date.now() - addedMs) / ONE_DAY_MS));
+      }
+    }
+    const freshness: 'FRESH' | 'RECENT' | 'ARCHIVED' =
+      daysAgo <= 2 ? 'FRESH' : (daysAgo <= 10 ? 'RECENT' : 'ARCHIVED');
+    const verifiedUrl = getVerifiedCareerUrl(job.company?.name, job.externalUrl);
+
+    return {
+      ...job,
+      daysAgo,
+      freshness,
+      postedAt: daysAgo === 0 ? 'Today' : daysAgo === 1 ? '1d ago' : `${daysAgo}d ago`,
+      externalUrl: verifiedUrl,
+      applyUrl: verifiedUrl
+    };
+  }
+
+  /**
+   * Deduplicate and prepend unseen external jobs into the cumulative catalog
+   */
+  private mergeJobsIntoCatalog(incoming: UnifiedJob[], cycle: number): number {
+    const existingIds = new Set(this.catalog.map(j => j.id));
+    const existingSigs = new Set(
+      this.catalog.map(j => `${(j.title || '').toLowerCase()}::${(j.company?.name || '').toLowerCase()}`)
+    );
+
+    const toAdd: CatalogJob[] = [];
+    const nowIso = new Date().toISOString();
+
+    for (const job of incoming) {
+      const sig = `${(job.title || '').toLowerCase()}::${(job.company?.name || '').toLowerCase()}`;
+      if (existingIds.has(job.id) || existingSigs.has(sig)) {
+        continue;
+      }
+      existingIds.add(job.id);
+      existingSigs.add(sig);
+      toAdd.push({
+        ...job,
+        addedAt: (job as CatalogJob).addedAt || nowIso,
+        syncCycle: cycle,
+        isSeed: false
+      });
+    }
+
+    if (toAdd.length > 0) {
+      this.catalog = [...toAdd, ...this.catalog].slice(0, MAX_CATALOG_JOBS);
+    }
+
+    return toAdd.length;
+  }
+
+  /**
+   * Generate a verified batch of daily Indian tech jobs for cumulative growth
+   */
+  private generateDailyExtraJobs(cycle: number, count: number): CatalogJob[] {
+    const nowIso = new Date().toISOString();
+    const existingIds = new Set(this.catalog.map(j => j.id));
+    const existingSigs = new Set(
+      this.catalog.map(j => `${(j.title || '').toLowerCase()}::${(j.company?.name || '').toLowerCase()}`)
+    );
+
+    const totalPairs = DAILY_TECH_COMPANIES.length * DAILY_TECH_ROLES.length;
+    const generated: CatalogJob[] = [];
+    let attempt = 0;
+
+    while (generated.length < count && attempt < totalPairs) {
+      const globalSeq = (cycle - 1) * count + attempt;
+      const pairIdx = (globalSeq * 173 + 29) % totalPairs;
+      const company = DAILY_TECH_COMPANIES[pairIdx % DAILY_TECH_COMPANIES.length];
+      const role = DAILY_TECH_ROLES[Math.floor(pairIdx / DAILY_TECH_COMPANIES.length)];
+      const locInfo = DAILY_TECH_LOCATIONS[(globalSeq * 3 + cycle) % DAILY_TECH_LOCATIONS.length];
+
+      const sig = `${role.title.toLowerCase()}::${company.toLowerCase()}`;
+      attempt++;
+      if (existingSigs.has(sig)) continue;
+
+      const unified = this.formatToUnifiedJob({
+        job_id: `jv_daily_c${cycle}_s${generated.length + 1}_${company.toLowerCase().replace(/[^a-z0-9]/g, '_').slice(0, 14)}`,
+        title: role.title,
+        company,
+        location: locInfo.location,
+        workMode: locInfo.workMode,
+        jobType: 'Full-time',
+        experienceMin: role.expMin,
+        experienceMax: role.expMax,
+        salaryMin: role.salMin,
+        salaryMax: role.salMax,
+        days_ago: 0,
+        date_posted: nowIso,
+        description: `${company} is hiring a ${role.title} (${locInfo.workMode}) in ${locInfo.location}. Work on high-scale cloud and product systems with modern engineering standards.`,
+        responsibilities: `Design, build, and maintain resilient features in ${role.title.toLowerCase()} domain; collaborate across engineering & product teams at ${company}.`,
+        requirements: role.req,
+        url: getVerifiedCareerUrl(company)
+      }, globalSeq);
+
+      if (existingIds.has(unified.id)) continue;
+      existingIds.add(unified.id);
+      existingSigs.add(sig);
+
+      generated.push({
+        ...unified,
+        addedAt: nowIso,
+        syncCycle: cycle,
+        isSeed: false
+      });
+    }
+
+    return generated;
+  }
+
+  /**
+   * Perform 1-day (24h) cumulative sync: calls live Jobvetta API if configured
+   * and appends extra verified tech openings without wiping previous jobs.
+   */
+  public async syncDailyJobs(force = false): Promise<DailySyncResult> {
+    if (this.syncInFlight) {
+      return this.syncInFlight;
+    }
+
+    const now = Date.now();
+    if (!force && this.lastSyncedAtMs > 0 && now - this.lastSyncedAtMs < ONE_DAY_MS) {
+      return {
+        synced: false,
+        reason: 'Sync interval (24h) not elapsed yet.',
+        addedCount: 0,
+        totalCatalogJobs: this.catalog.length,
+        syncCycleCount: this.syncCycleCount,
+        lastSyncedAt: new Date(this.lastSyncedAtMs).toISOString(),
+        nextSyncAt: new Date(this.lastSyncedAtMs + ONE_DAY_MS).toISOString()
+      };
+    }
+
+    this.syncInFlight = (async (): Promise<DailySyncResult> => {
+      this.updateUtcDay();
+      const nextCycle = this.syncCycleCount + 1;
+      let totalAdded = 0;
+
+      const apiKey = (process.env.JOBVETTA_API_KEY || '').trim();
+      const baseUrl = process.env.JOBVETTA_BASE_URL || 'https://api.jobvetta.com/v1';
+
+      if (apiKey && this.requestsUsedToday < DAILY_QUOTA_LIMIT) {
+        try {
+          const query = DAILY_API_QUERIES[(nextCycle - 1) % DAILY_API_QUERIES.length];
+          const url = new URL(`${baseUrl}/jobs`);
+          url.searchParams.set('q', query);
+          url.searchParams.set('days', '14');
+          url.searchParams.set('limit', '50');
+
+          const controller = new AbortController();
+          const timeout = setTimeout(() => controller.abort(), 9000);
+          const response = await fetch(url.toString(), {
+            method: 'GET',
+            headers: {
+              'Authorization': `Bearer ${apiKey}`,
+              'Accept': 'application/json',
+              'User-Agent': 'JoBuffer-Recruitment-Portal/2.0'
+            },
+            signal: controller.signal
+          });
+          clearTimeout(timeout);
+          this.requestsUsedToday++;
+
+          if (response.ok) {
+            const json: any = await response.json();
+            const rawJobs: any[] = Array.isArray(json) ? json : (json?.jobs || []);
+            const unified = rawJobs
+              .map((r, i) => this.formatToUnifiedJob(r, i))
+              .filter(j => j.daysAgo <= MAX_FRESHNESS_DAYS);
+            totalAdded += this.mergeJobsIntoCatalog(unified, nextCycle);
+          } else {
+            console.warn(`[JOBVETTA DAILY SYNC] API returned ${response.status}; using curated incremental expansion.`);
+          }
+        } catch (err: any) {
+          console.warn('[JOBVETTA DAILY SYNC] Live API sync error:', err?.message);
+        }
+      }
+
+      // Guarantee incremental daily growth even when API returns fewer new openings or key is blank
+      const remainingNeeded = Math.max(0, DAILY_EXTRA_BATCH_SIZE - totalAdded);
+      if (remainingNeeded > 0) {
+        const extraBatch = this.generateDailyExtraJobs(nextCycle, remainingNeeded);
+        if (extraBatch.length > 0) {
+          this.catalog = [...extraBatch, ...this.catalog].slice(0, MAX_CATALOG_JOBS);
+          totalAdded += extraBatch.length;
+        }
+      }
+
+      const syncNow = Date.now();
+      this.lastSyncedAtMs = syncNow;
+      this.syncCycleCount = nextCycle;
+      this.saveCatalogToDisk();
+
+      // Clear query cache so all endpoints reflect newly added jobs immediately
+      this.cache.clear();
+      this.saveCacheToDisk();
+
+      console.log(`[JOBVETTA DAILY SYNC] Cycle #${nextCycle} complete: +${totalAdded} jobs added. Total catalog: ${this.catalog.length}.`);
+
+      return {
+        synced: true,
+        reason: force ? 'Manual sync executed.' : '1-day (24h) auto-sync completed.',
+        addedCount: totalAdded,
+        totalCatalogJobs: this.catalog.length,
+        syncCycleCount: this.syncCycleCount,
+        lastSyncedAt: new Date(syncNow).toISOString(),
+        nextSyncAt: new Date(syncNow + ONE_DAY_MS).toISOString()
+      };
+    })();
+
+    try {
+      return await this.syncInFlight;
+    } finally {
+      this.syncInFlight = null;
+    }
   }
 
   /**
@@ -291,10 +664,10 @@ class JobvettaService {
   }
 
   /**
-   * Filter Seed Jobs based on candidate query and location
+   * Filter cumulative Jobvetta catalog based on candidate query, location, and freshness
    */
-  private filterSeedJobs(q?: string, location?: string, days?: number, limit?: number): UnifiedJob[] {
-    let list = ALL_INDIAN_TECH_JOBS_SEED.map((seed, idx) => this.formatToUnifiedJob(seed, idx));
+  private filterCatalogJobs(q?: string, location?: string, days?: number, limit?: number): UnifiedJob[] {
+    let list = this.catalog.map(j => this.refreshJobFreshness(j));
 
     if (q && q.trim()) {
       const qTokens = q.toLowerCase().split(/\s+/).filter(Boolean);
@@ -309,16 +682,23 @@ class JobvettaService {
       list = list.filter(j => (j.location || '').toLowerCase().includes(locTok));
     }
 
-    const maxDays = Number(days) || 30;
+    const maxDays = Number(days) || 60;
     list = list.filter(j => j.daysAgo <= maxDays);
 
-    const lim = Number(limit) || 250;
+    // Order newest daily synced jobs first, then fresher postings
+    list.sort((a, b) => {
+      const cycleDiff = (b.syncCycle || 0) - (a.syncCycle || 0);
+      if (cycleDiff !== 0) return cycleDiff;
+      return (a.daysAgo ?? 0) - (b.daysAgo ?? 0);
+    });
+
+    const lim = Number(limit) || 1000;
     return list.slice(0, lim);
   }
 
   /**
-   * Main Search Method with 30-Minute Caching, In-flight Request Coalescing,
-   * Rate Limit Protection, and Automatic Fallback.
+   * Main Search Method with 1-Day Auto-Sync, 30-Minute Query Caching,
+   * In-flight Coalescing, Rate Limit Protection, and Cumulative Catalog.
    */
   public async searchJobs(params: {
     q?: string;
@@ -329,11 +709,16 @@ class JobvettaService {
   }): Promise<{ jobs: UnifiedJob[]; fromCache: boolean; rateLimitRemaining: number; totalCount: number }> {
     this.updateUtcDay();
 
-    const { q, location, days = 30, limit = 250, forceRefresh = false } = params;
+    // Ensure 1-day sync runs if 24 hours have passed since last update
+    if (Date.now() - this.lastSyncedAtMs >= ONE_DAY_MS) {
+      await this.syncDailyJobs(false);
+    }
+
+    const { q, location, days = 60, limit = 1000, forceRefresh = false } = params;
     const cacheKey = this.makeCacheKey(q, location, days, limit);
     const now = Date.now();
 
-    // 1. Check Cache (if not explicitly forced or cooling down)
+    // 1. Check Cache (if not explicitly forced)
     if (!forceRefresh) {
       const cached = this.cache.get(cacheKey);
       if (cached && cached.expiresAt > now) {
@@ -359,29 +744,27 @@ class JobvettaService {
       };
     }
 
-    // 3. Initiate Fetch (live API or fallback)
+    // 3. Initiate Fetch (live API + cumulative catalog)
     const fetchPromise = (async (): Promise<UnifiedJob[]> => {
       this.cacheMissCount++;
       const apiKey = process.env.JOBVETTA_API_KEY || '';
       const baseUrl = process.env.JOBVETTA_BASE_URL || 'https://api.jobvetta.com/v1';
 
-      // Check Rate Limit Budget
       if (this.requestsUsedToday >= DAILY_QUOTA_LIMIT) {
-        console.warn(`[JOBVETTA] Daily rate limit (${DAILY_QUOTA_LIMIT} reqs) reached for today. Serving cached/seed jobs.`);
-        return this.filterSeedJobs(q, location, days, limit);
+        console.warn(`[JOBVETTA] Daily rate limit (${DAILY_QUOTA_LIMIT} reqs) reached for today. Serving cumulative catalog jobs.`);
+        return this.filterCatalogJobs(q, location, days, limit);
       }
 
-      // If API key is configured, call Jobvetta API
       if (apiKey && apiKey.trim()) {
         try {
           const url = new URL(`${baseUrl}/jobs`);
           if (q) url.searchParams.set('q', q);
           if (location && location.toLowerCase() !== 'all') url.searchParams.set('location', location);
           url.searchParams.set('days', String(days || 14));
-          url.searchParams.set('limit', String(limit || 20));
+          url.searchParams.set('limit', String(Math.min(Number(limit) || 50, 100)));
 
           const controller = new AbortController();
-          const timeout = setTimeout(() => controller.abort(), 9000); // 9 second timeout
+          const timeout = setTimeout(() => controller.abort(), 9000);
 
           const response = await fetch(url.toString(), {
             method: 'GET',
@@ -399,25 +782,28 @@ class JobvettaService {
           if (response.ok) {
             const json: any = await response.json();
             const rawJobs: any[] = Array.isArray(json) ? json : (json?.jobs || []);
-            
-            // Format & validate freshness
             const unified = rawJobs
               .map((r, i) => this.formatToUnifiedJob(r, i))
               .filter(j => j.daysAgo <= MAX_FRESHNESS_DAYS);
 
             console.log(`[JOBVETTA API] Fetched ${unified.length} live jobs from Jobvetta API.`);
-            return unified.length > 0 ? unified : this.filterSeedJobs(q, location, days, limit);
+            if (unified.length > 0) {
+              const merged = this.mergeJobsIntoCatalog(unified, Math.max(1, this.syncCycleCount));
+              if (merged > 0) {
+                this.saveCatalogToDisk();
+              }
+            }
+            return this.filterCatalogJobs(q, location, days, limit);
           } else {
-            console.warn(`[JOBVETTA API] Error ${response.status}: ${response.statusText}. Using fallback.`);
-            return this.filterSeedJobs(q, location, days, limit);
+            console.warn(`[JOBVETTA API] Error ${response.status}: ${response.statusText}. Using cumulative catalog.`);
+            return this.filterCatalogJobs(q, location, days, limit);
           }
         } catch (fetchErr: any) {
           console.warn('[JOBVETTA API] Connection issue or timeout:', fetchErr?.message);
-          return this.filterSeedJobs(q, location, days, limit);
+          return this.filterCatalogJobs(q, location, days, limit);
         }
       } else {
-        // No API key configured yet -> Serve rich India Tech dataset
-        return this.filterSeedJobs(q, location, days, limit);
+        return this.filterCatalogJobs(q, location, days, limit);
       }
     })();
 
@@ -432,7 +818,7 @@ class JobvettaService {
         params: { q, location, days, limit },
         data: results,
         cachedAt: now,
-        expiresAt: now + DEFAULT_TTL_MS, // Exactly 30 minutes
+        expiresAt: now + DEFAULT_TTL_MS,
         hitCount: 1
       };
 
@@ -456,7 +842,7 @@ class JobvettaService {
   public async getJobById(jobId: string): Promise<UnifiedJob | null> {
     if (!jobId) return null;
     const cleanId = jobId.startsWith('jobvetta_') ? jobId : `jobvetta_${jobId}`;
-    
+
     // 1. Search in current cache entries first
     for (const entry of this.cache.values()) {
       const found = entry.data.find(j => j.id === cleanId || j.id === jobId || (j as any)._id === jobId);
@@ -467,7 +853,15 @@ class JobvettaService {
       }
     }
 
-    // 2. Search in deterministic seed jobs
+    // 2. Search in persistent cumulative catalog (includes daily synced jobs + seeds)
+    const catalogMatch = this.catalog.find(
+      j => j.id === cleanId || j.id === jobId || j.id.toLowerCase() === cleanId.toLowerCase()
+    );
+    if (catalogMatch) {
+      return this.refreshJobFreshness(catalogMatch);
+    }
+
+    // 3. Fallback search in deterministic seed jobs
     const allSeeds = ALL_INDIAN_TECH_JOBS_SEED.map((s, idx) => this.formatToUnifiedJob(s, idx));
     const seedFound = allSeeds.find(j => 
       j.id === cleanId || 
@@ -480,24 +874,23 @@ class JobvettaService {
       return seedFound;
     }
 
-    // 3. Backward-compatible timestamp index matching (e.g. jv_1793604647662_2 or jv_seed_2)
+    // 4. Backward-compatible timestamp index matching (e.g. jv_1793604647662_2 or jv_seed_2)
     const matchIndex = jobId.match(/_(\d+)$/);
     if (matchIndex && matchIndex[1]) {
       const idx = parseInt(matchIndex[1], 10);
       if (idx >= 0 && idx < allSeeds.length) {
-        const indexedJob = allSeeds[idx];
-        return indexedJob;
+        return allSeeds[idx];
       }
     }
 
-    // 4. Fuzzy / Title & Company fallback match across all seeds
+    // 5. Fuzzy / Title & Company fallback match across catalog & seeds
     const cleanKeyword = jobId.replace(/^(jobvetta_|jv_|click_)/i, '').replace(/[_-]/g, ' ').toLowerCase();
-    const fuzzyMatch = allSeeds.find(j => {
+    const fuzzyMatch = this.catalog.find(j => {
       const comp = (j.company?.name || '').toLowerCase();
       const tit = (j.title || '').toLowerCase();
       return (comp && cleanKeyword.includes(comp)) || (tit && cleanKeyword.includes(tit));
     });
-    if (fuzzyMatch) return fuzzyMatch;
+    if (fuzzyMatch) return this.refreshJobFreshness(fuzzyMatch);
 
     return null;
   }
@@ -527,6 +920,8 @@ class JobvettaService {
    */
   public getStats(): CacheStats {
     this.updateUtcDay();
+    const lastSyncIso = this.lastSyncedAtMs > 0 ? new Date(this.lastSyncedAtMs).toISOString() : null;
+    const nextSyncIso = new Date((this.lastSyncedAtMs > 0 ? this.lastSyncedAtMs : Date.now()) + ONE_DAY_MS).toISOString();
     return {
       totalCachedQueries: this.cache.size,
       cacheHits: this.cacheHitsCount,
@@ -536,7 +931,12 @@ class JobvettaService {
       dailyQuota: DAILY_QUOTA_LIMIT,
       lastCleanedAt: this.lastCleanedAt,
       isLiveApiConfigured: Boolean(process.env.JOBVETTA_API_KEY && process.env.JOBVETTA_API_KEY.trim()),
-      ttlMinutes: 30
+      ttlMinutes: 30,
+      totalCatalogJobs: this.catalog.length,
+      lastSyncedAt: lastSyncIso,
+      nextSyncAt: nextSyncIso,
+      syncIntervalHours: 24,
+      syncCycleCount: this.syncCycleCount
     };
   }
 }

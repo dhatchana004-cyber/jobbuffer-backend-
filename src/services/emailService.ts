@@ -20,7 +20,18 @@ const transporter = nodemailer.createTransport({
   socketTimeout: 8000
 });
 
-const FRONTEND_URL = process.env.FRONTEND_URL || 'https://jobuffer.com';
+function getRecruiterPortalUrl(): string {
+  return (process.env.FRONTEND_URL || 'https://jobuffer.com').replace(/\/+$/, '');
+}
+
+function getCandidatePortalUrl(): string {
+  if (process.env.CANDIDATE_FRONTEND_URL) {
+    return process.env.CANDIDATE_FRONTEND_URL.replace(/\/+$/, '');
+  }
+  return process.env.NODE_ENV === 'production'
+    ? 'https://candidate.jobuffer.com'
+    : 'http://localhost:5174';
+}
 
 /**
  * Safely resolves the sender display name, guaranteeing that any legacy
@@ -221,11 +232,12 @@ export const sendApplicationReceivedEmail = async (
     companyId
   );
 
+  const candidatePortalUrl = getCandidatePortalUrl();
   const html = wrapInBrandedLayout(
     subject,
     body,
     companyName,
-    { text: 'View Application Status', url: `${FRONTEND_URL}/login` }
+    { text: 'View Application Status', url: `${candidatePortalUrl}/login?redirect=/applications` }
   );
 
   try {
@@ -284,13 +296,16 @@ export const sendShortlistEmail = async (
   const fromAddress = process.env.SMTP_FROM || 'career@tridinsoftware.com';
   const fromName = getSenderName(companyName, 'JoBuffer Careers');
 
+  const candidatePortalUrl = getCandidatePortalUrl();
+  const candidateAppsUrl = `${candidatePortalUrl}/login?redirect=/applications`;
+
   const { subject, body, customReplyTo, replyTo } = templateService.render(
     'SHORTLISTED',
     {
       candidate_name: candidateName || 'Candidate',
       job_title: jobTitle,
       company_name: companyName,
-      action_url: `${FRONTEND_URL}/login`
+      action_url: candidateAppsUrl
     },
     companyId
   );
@@ -299,7 +314,7 @@ export const sendShortlistEmail = async (
     subject,
     body,
     companyName,
-    { text: 'Open Candidate Portal', url: `${FRONTEND_URL}/login` }
+    { text: 'Open Candidate Portal', url: candidateAppsUrl }
   );
 
   try {
@@ -368,11 +383,12 @@ export const sendRejectionEmail = async (
     companyId
   );
 
+  const candidatePortalUrl = getCandidatePortalUrl();
   const html = wrapInBrandedLayout(
     subject,
     body,
     companyName,
-    { text: 'Browse Other Opportunities', url: `${FRONTEND_URL}/login` }
+    { text: 'Browse Other Opportunities', url: `${candidatePortalUrl}/jobs` }
   );
 
   try {
@@ -535,6 +551,9 @@ export const sendJobOfferEmail = async (
 
   const user_first_name = (recruiterName || 'Hiring').split(' ')[0];
 
+  const candidatePortalUrl = getCandidatePortalUrl();
+  const offerReviewUrl = `${candidatePortalUrl}/login?redirect=/applications`;
+
   const { subject, body, customReplyTo, replyTo } = templateService.render(
     'JOB_OFFER',
     {
@@ -542,7 +561,7 @@ export const sendJobOfferEmail = async (
       job_title: jobTitle,
       company_name: companyName,
       user_first_name,
-      action_url: `${FRONTEND_URL}/login`
+      action_url: offerReviewUrl
     },
     companyId
   );
@@ -551,7 +570,7 @@ export const sendJobOfferEmail = async (
     subject,
     body,
     companyName,
-    { text: 'Review Job Offer Letter', url: `${FRONTEND_URL}/login` }
+    { text: 'Review Job Offer Letter', url: offerReviewUrl }
   );
 
   try {
@@ -610,7 +629,7 @@ export const sendAnnouncementEmail = async (
     subject,
     bodyText,
     'JoBuffer Platform',
-    { text: 'Open Platform', url: `${FRONTEND_URL}/login` }
+    { text: 'Open Platform', url: `${getRecruiterPortalUrl()}/login` }
   );
 
   try {

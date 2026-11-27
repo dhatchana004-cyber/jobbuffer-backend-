@@ -1,7 +1,7 @@
 import { Request, Response, NextFunction } from 'express';
 import jwt from 'jsonwebtoken';
 
-const JWT_SECRET = (process.env.JWT_SECRET as string) || 'fallback-secret-key-change-in-production';
+const getJwtSecret = () => process.env.JWT_SECRET || 'fallback-secret-key-change-in-production';
 
 export interface AuthRequest extends Request {
   user?: {
@@ -19,7 +19,7 @@ export const authenticate = (req: AuthRequest, res: Response, next: NextFunction
     }
 
     const token = authHeader.split(' ')[1];
-    const decoded = jwt.verify(token, JWT_SECRET) as any;
+    const decoded = jwt.verify(token, getJwtSecret()) as any;
 
     req.user = {
       id: decoded.id,

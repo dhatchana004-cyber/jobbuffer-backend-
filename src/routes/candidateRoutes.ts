@@ -99,13 +99,39 @@ router.get('/profile', async (req: Request, res: Response) => {
       });
     }
 
-    const hasResume = !!(candidateProfile?.resumes && candidateProfile.resumes.length > 0);
+    let hasResume = !!(candidateProfile?.resumes && candidateProfile.resumes.length > 0);
+    const uploadsDir = path.join(__dirname, '../../uploads');
+
+    // Auto-discover resume from uploads directory if not yet registered in database
+    if (!hasResume && fs.existsSync(uploadsDir)) {
+      try {
+        const files = fs.readdirSync(uploadsDir);
+        const namePart = (user.name || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+        const matched = files.find(f => {
+          const fl = f.toLowerCase();
+          return (namePart && namePart.length >= 3 && fl.includes(namePart) && (fl.endsWith('.pdf') || fl.endsWith('.docx') || fl.endsWith('.doc'))) ||
+                 (user.id && fl.includes(user.id.toLowerCase()));
+        });
+        if (matched) {
+          const autoResume = await prisma.resume.create({
+            data: {
+              candidateId: candidateProfile.id,
+              fileName: matched,
+              fileUrl: `/api/resumes/${matched}`,
+              isPrimary: true
+            }
+          });
+          candidateProfile.resumes = [autoResume];
+          hasResume = true;
+        }
+      } catch (err) {}
+    }
+
     const primaryResume = hasResume ? candidateProfile.resumes[0] : null;
     const cleanResumeName = primaryResume?.fileName ? decodeURIComponent(primaryResume.fileName) : null;
     let skillNames = candidateProfile.skills ? candidateProfile.skills.map((s: any) => s.name) : [];
 
     // Dynamically parse candidate resume from uploads directory if available
-    const uploadsDir = path.join(__dirname, '../../uploads');
     let parsedResume: any = null;
     if (hasResume) {
       parsedResume = await getParsedResumeForCandidate(uploadsDir, user.id, primaryResume?.fileUrl || primaryResume?.fileName);
@@ -829,6 +855,168 @@ router.get('/messages/conversations', async (req: Request, res: Response) => {
   } catch (err) {
     console.error('Error fetching candidate conversations:', err);
     return res.status(200).json([]);
+  }
+});
+
+// Candidate Saved Jobs / Bookmarks APIs
+router.get(['/saved-jobs', '/jobs/saved'], async (req: Request, res: Response) => {
+  try {
+    const { userId, email } = req.query;
+    let targetUserId = userId ? String(userId) : null;
+    const authHeader = req.headers.authorization;
+    if (authHeader && authHeader.startsWith('Bearer ')) {
+      try {
+        const decoded: any = jwt.verify(authHeader.split(' ')[1], process.env.JWT_SECRET || 'secret');
+        if (decoded?.id || decoded?.userId) targetUserId = decoded.id || decoded.userId;
+      } catch {}
+    }
+    if (!targetUserId && email) {
+      const u = await prisma.user.findUnique({ where: { email: String(email).toLowerCase().trim() } });
+      if (u) targetUserId = u.id;
+    }
+
+    if (!targetUserId) {
+      return res.status(200).json({ savedJobIds: [], jobs: [] });
+    }
+
+    const cp = await prisma.candidateProfile.findUnique({ where: { userId: targetUserId } });
+    if (!cp) {
+      return res.status(200).json({ savedJobIds: [], jobs: [] });
+    }
+
+    const savedRecords = await prisma.savedJob.findMany({
+      where: { candidateId: cp.id },
+      include: {
+        job: {
+          include: {
+            company: { select: { id: true, name: true, logo: true, headquarters: true } }
+          }
+        }
+      },
+      orderBy: { createdAt: 'desc' }
+    });
+
+    const savedJobIds = savedRecords.map(r => r.jobId);
+    const jobs = savedRecords.map(r => r.job).filter(Boolean);
+
+    return res.status(200).json({ savedJobIds, jobs, count: savedJobIds.length });
+  } catch (error) {
+    console.error('Error fetching saved jobs:', error);
+    return res.status(200).json({ savedJobIds: [], jobs: [] });
+  }
+});
+
+router.post(['/saved-jobs/:jobId', '/jobs/saved/:jobId'], async (req: Request, res: Response) => {
+  try {
+    const rawJobId = req.params.jobId;
+    const jobId = String(rawJobId || '').trim();
+    const { userId, email } = req.body;
+
+    let targetUserId = userId ? String(userId) : null;
+    const authHeader = req.headers.authorization;
+    if (authHeader && authHeader.startsWith('Bearer ')) {
+      try {
+        const decoded: any = jwt.verify(authHeader.split(' ')[1], process.env.JWT_SECRET || 'secret');
+        if (decoded?.id || decoded?.userId) targetUserId = decoded.id || decoded.userId;
+      } catch {}
+    }
+    if (!targetUserId && email) {
+      const u = await prisma.user.findUnique({ where: { email: String(email).toLowerCase().trim() } });
+      if (u) targetUserId = u.id;
+    }
+
+    if (!targetUserId) {
+      return res.status(401).json({ message: 'Unauthorized candidate' });
+    }
+
+    let cp = await prisma.candidateProfile.findUnique({ where: { userId: targetUserId } });
+    if (!cp) {
+      cp = await prisma.candidateProfile.create({
+        data: { userId: targetUserId, location: 'Chennai, India' }
+      });
+    }
+
+    // Ensure Job exists in DB (even if Jobvetta external)
+    const existingJob = await prisma.job.findUnique({ where: { id: jobId } });
+    if (!existingJob) {
+      let comp = await prisma.company.findFirst();
+      if (!comp) {
+        comp = await prisma.company.create({
+          data: { name: 'Verified Partner', headquarters: 'India' }
+        });
+      }
+      let rec = await prisma.recruiterProfile.findFirst();
+      if (!rec) {
+        const fallbackUser = (await prisma.user.findFirst({ where: { role: 'RECRUITER' } })) || (await prisma.user.findFirst());
+        if (fallbackUser) {
+          rec = await prisma.recruiterProfile.create({
+            data: { userId: fallbackUser.id, companyId: comp.id }
+          });
+        }
+      }
+      if (!rec) {
+        return res.status(400).json({ message: 'Unable to bookmark job without an active recruiter profile' });
+      }
+      await prisma.job.create({
+        data: {
+          id: jobId,
+          title: 'Verified Job Opening',
+          description: 'Job opening',
+          responsibilities: 'Role responsibilities',
+          requirements: 'Role requirements',
+          location: 'Chennai, India',
+          companyId: comp.id,
+          recruiterId: rec.id,
+          status: 'PUBLISHED'
+        }
+      });
+    }
+
+    // Check if already saved
+    const existing = await prisma.savedJob.findUnique({
+      where: {
+        candidateId_jobId: {
+          candidateId: cp.id,
+          jobId
+        }
+      }
+    });
+
+    let saved = false;
+    if (existing) {
+      await prisma.savedJob.delete({
+        where: {
+          candidateId_jobId: {
+            candidateId: cp.id,
+            jobId
+          }
+        }
+      });
+      saved = false;
+    } else {
+      await prisma.savedJob.create({
+        data: {
+          candidateId: cp.id,
+          jobId
+        }
+      });
+      saved = true;
+    }
+
+    const currentSaved = await prisma.savedJob.findMany({
+      where: { candidateId: cp.id },
+      select: { jobId: true }
+    });
+
+    return res.status(200).json({
+      success: true,
+      saved,
+      jobId,
+      savedJobIds: currentSaved.map(s => s.jobId)
+    });
+  } catch (error) {
+    console.error('Error toggling saved job:', error);
+    return res.status(500).json({ message: 'Error toggling saved job' });
   }
 });
 

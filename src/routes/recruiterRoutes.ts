@@ -28,6 +28,8 @@ import {
   getRecruiterEmailTemplates,
   getRecruiterEmailTemplateByCode,
   updateRecruiterEmailTemplate,
+  createRecruiterEmailTemplate,
+  deleteRecruiterEmailTemplate,
   testSendRecruiterEmailTemplate,
   getRecruiterEmailDeliveryLogs,
   deleteRecruiterApplication,
@@ -84,9 +86,11 @@ router.put('/company', authenticate, authorize('RECRUITER'), updateCompanyProfil
 
 // Recruiter Company-Specific Email Templates & Delivery Logs
 router.get('/email-templates', authenticate, authorize('RECRUITER'), getRecruiterEmailTemplates);
+router.post('/email-templates', authenticate, authorize('RECRUITER'), createRecruiterEmailTemplate);
+router.post('/email-templates/test-send', authenticate, authorize('RECRUITER'), testSendRecruiterEmailTemplate);
 router.get('/email-templates/:code', authenticate, authorize('RECRUITER'), getRecruiterEmailTemplateByCode);
 router.put('/email-templates/:code', authenticate, authorize('RECRUITER'), updateRecruiterEmailTemplate);
-router.post('/email-templates/test-send', authenticate, authorize('RECRUITER'), testSendRecruiterEmailTemplate);
+router.delete('/email-templates/:code', authenticate, authorize('RECRUITER'), deleteRecruiterEmailTemplate);
 router.get('/email-delivery-logs', authenticate, authorize('RECRUITER'), getRecruiterEmailDeliveryLogs);
 
 export default router;

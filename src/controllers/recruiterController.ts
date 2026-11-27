@@ -668,8 +668,7 @@ export const getCompanyProfile = async (req: any, res: Response) => {
     let profile = await getOrEnsureRecruiterProfile(userId);
 
     if (!profile) {
-      const defaultComp = await prisma.company.findFirst() || { name: 'JoBuffer Company', industry: 'Information Technology' };
-      return res.status(200).json(defaultComp);
+      return res.status(404).json({ message: 'Recruiter profile not found' });
     }
 
     if (!profile.company) {
@@ -781,9 +780,10 @@ export const getCandidates = async (req: any, res: Response) => {
       }).catch(() => {});
     }
 
-    // Recruiter only sees candidates who applied to their own posted jobs (Admin sees all)
+    // In Candidates Discovery, show all registered platform candidates so recruiters can discover & invite them!
+    // If onlyApplied is explicitly requested (e.g. Applicant Tracking), filter to recruiter's jobs.
     const candidateWhereClause: any = {};
-    if (req.user?.role !== 'ADMIN' && profile) {
+    if (req.user?.role !== 'ADMIN' && profile && (req.query.onlyApplied === 'true' || req.query.appliedOnly === 'true')) {
       candidateWhereClause.applications = {
         some: {
           job: {
@@ -1639,12 +1639,9 @@ export const updateRecruiterEmailTemplate = async (req: any, res: Response) => {
   try {
     const userId = req.user?.id;
     const { code } = req.params;
-    const { subject, body, customReplyTo, replyTo, language } = req.body;
+    const { name, subject, body, customReplyTo, replyTo, language } = req.body;
 
-    const profile = await prisma.recruiterProfile.findUnique({
-      where: { userId },
-      include: { company: true }
-    });
+    const profile = await getOrEnsureRecruiterProfile(userId);
     if (!profile) return res.status(404).json({ message: 'Recruiter profile not found' });
     const companyId = profile.companyId || profile.id;
 
@@ -1652,13 +1649,14 @@ export const updateRecruiterEmailTemplate = async (req: any, res: Response) => {
       companyId,
       code,
       {
+        ...(name && String(name).trim() ? { name: String(name).trim() } : {}),
         subject,
         body,
         customReplyTo: Boolean(customReplyTo),
         replyTo: replyTo || '',
         language: language || 'English (English)'
       },
-      [profile.id, profile.companyId || '']
+      [profile.id, profile.companyId || ''].filter(Boolean)
     );
 
     console.log(`[TEMPLATE UPDATE] Company ${companyId} (${profile.company?.name || 'Company'}) updated template ${code}`);
@@ -1669,10 +1667,66 @@ export const updateRecruiterEmailTemplate = async (req: any, res: Response) => {
   }
 };
 
+export const createRecruiterEmailTemplate = async (req: any, res: Response) => {
+  try {
+    const userId = req.user?.id;
+    const { name, subject, body, customReplyTo, replyTo, language } = req.body;
+    if (!name || !String(name).trim() || !subject || !String(subject).trim() || !body || !String(body).trim()) {
+      return res.status(400).json({ message: 'Template name, subject, and body are required' });
+    }
+
+    const profile = await getOrEnsureRecruiterProfile(userId);
+    if (!profile) return res.status(404).json({ message: 'Recruiter profile not found' });
+    const companyId = profile.companyId || profile.id;
+
+    const created = templateService.createCompanyTemplate(companyId, {
+      name: String(name).trim(),
+      subject: String(subject),
+      body: String(body),
+      language: language || 'English (English)',
+      customReplyTo: Boolean(customReplyTo),
+      replyTo: replyTo || ''
+    });
+
+    console.log(`[TEMPLATE CREATE] Company ${companyId} created custom template ${created.code}`);
+    return res.status(201).json({ message: 'Email template created successfully', template: created });
+  } catch (error: any) {
+    console.error('Error creating recruiter template:', error);
+    return res.status(500).json({ message: 'Error creating template', error: error?.message });
+  }
+};
+
+export const deleteRecruiterEmailTemplate = async (req: any, res: Response) => {
+  try {
+    const userId = req.user?.id;
+    const { code } = req.params;
+
+    const profile = await getOrEnsureRecruiterProfile(userId);
+    if (!profile) return res.status(404).json({ message: 'Recruiter profile not found' });
+    const companyId = profile.companyId || profile.id;
+
+    const outcome = templateService.deleteCompanyTemplate(
+      companyId,
+      code,
+      [profile.id, profile.companyId || ''].filter(Boolean)
+    );
+
+    return res.status(200).json({
+      message: outcome.resetToDefault
+        ? 'Template reset to default copy successfully'
+        : 'Custom email template deleted successfully',
+      ...outcome
+    });
+  } catch (error: any) {
+    console.error('Error deleting recruiter template:', error);
+    return res.status(500).json({ message: 'Error deleting template', error: error?.message });
+  }
+};
+
 export const testSendRecruiterEmailTemplate = async (req: any, res: Response) => {
   try {
     const userId = req.user?.id;
-    const { code, targetEmail } = req.body;
+    const { code, targetEmail, customSubject, customBody, customReplyTo } = req.body;
 
     const profile = await prisma.recruiterProfile.findUnique({
       where: { userId },
@@ -1685,7 +1739,27 @@ export const testSendRecruiterEmailTemplate = async (req: any, res: Response) =>
     const emailToSend = targetEmail || req.user?.email || 'test@example.com';
 
     let result;
-    if (code === 'INTERVIEW_REMINDER') {
+    if (customSubject && customBody) {
+      const candidatePortal = (process.env.CANDIDATE_FRONTEND_URL || 'http://localhost:5174').replace(/\/+$/, '');
+      const sampleVars: Record<string, string> = {
+        '{candidate_name}': 'Sample Candidate',
+        '{job_title}': 'Senior Software Engineer',
+        '{company_name}': companyName,
+        '{interview_url}': 'https://meet.google.com/jobuffer-test',
+        '{interview_date}': new Date(Date.now() + 86400000).toLocaleDateString('en-US', { weekday: 'long', month: 'short', day: 'numeric', year: 'numeric' }),
+        '{interview_time}': '10:30 AM IST',
+        '{user_first_name}': recruiterName.split(' ')[0],
+        '{user_last_name}': recruiterName.split(' ').slice(1).join(' ') || 'HR',
+        '{action_url}': `${candidatePortal}/login?redirect=/applications`
+      };
+      let subj = String(customSubject);
+      let bdy = String(customBody);
+      for (const [k, v] of Object.entries(sampleVars)) {
+        subj = subj.split(k).join(v);
+        bdy = bdy.split(k).join(v);
+      }
+      result = await sendAnnouncementEmail(emailToSend, recruiterName, subj, bdy, customReplyTo, companyId);
+    } else if (code === 'INTERVIEW_REMINDER') {
       result = await sendInterviewReminderEmail(
         emailToSend,
         'Sample Candidate',
@@ -1927,10 +2001,27 @@ export const getRecruiterSubscription = async (req: any, res: Response) => {
     const maxProfiles = isPro ? (config.candidateProfileLimit || 100) : 50;
     const viewedProfilesCount = profile.viewedProfilesCount || 0;
 
+    // Compute per-recruiter plan duration & expiry strictly from this recruiter's latest completed payment
+    const allPayments = getSubscriptionPayments();
+    const latestRecruiterPayment = allPayments.find(
+      (p) => (p.recruiterId === profile.id || (profile.user?.email && p.recruiterEmail === profile.user.email)) && p.status === 'COMPLETED'
+    );
+    const duration = latestRecruiterPayment?.duration || '1_MONTH';
+    const durationDays = duration === '6_MONTH' ? 180 : (duration === '3_MONTH' ? 90 : 30);
+    const activatedAt = profile.planActivatedAt
+      ? new Date(profile.planActivatedAt)
+      : (latestRecruiterPayment?.paidAt ? new Date(latestRecruiterPayment.paidAt) : new Date());
+    const expiresAt = isPro ? new Date(activatedAt.getTime() + durationDays * 24 * 60 * 60 * 1000) : null;
+    const daysRemaining = expiresAt ? Math.max(0, Math.ceil((expiresAt.getTime() - Date.now()) / (1000 * 60 * 60 * 24))) : 0;
+
     return res.status(200).json({
       plan,
       isPro,
-      planActivatedAt: profile.planActivatedAt || new Date(),
+      duration,
+      durationDays,
+      planActivatedAt: activatedAt,
+      planExpiresAt: expiresAt,
+      daysRemaining,
       pricing: config,
       recruiterPlans,
       limits: {
