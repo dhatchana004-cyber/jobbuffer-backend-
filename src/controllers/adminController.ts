@@ -88,11 +88,7 @@ export const getCandidates = async (req: Request, res: Response) => {
     for (const u of candUsersWithoutProfile) {
       await prisma.candidateProfile.create({
         data: {
-          userId: u.id,
-          location: 'Chennai, India',
-          workMode: 'Hybrid / Remote',
-          noticePeriod: '15 Days',
-          expectedSalary: '₹8,50,000 - ₹14,00,000 PA'
+          userId: u.id
         }
       }).catch(() => {});
     }
@@ -147,7 +143,7 @@ export const getCandidates = async (req: Request, res: Response) => {
         experienceList: extDetails.experienceList || [],
         certifications: extDetails.certifications || [],
         projects: extDetails.projects || [],
-        languages: extDetails.languages || ['English', 'Tamil'],
+        languages: extDetails.languages || [],
         links: extDetails.links || {},
         skills: candSkills,
         status: c.user.status,
@@ -392,7 +388,7 @@ export const getAdminApplications = async (req: Request, res: Response) => {
         bio: extDetails.bio || '',
         certifications: extDetails.certifications || [],
         projects: extDetails.projects || [],
-        languages: extDetails.languages || ['English', 'Tamil'],
+        languages: extDetails.languages || [],
         links: extDetails.links || {},
         jobId: app.job.id,
         jobTitle: app.job.title,

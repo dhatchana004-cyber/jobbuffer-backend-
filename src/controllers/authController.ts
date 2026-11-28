@@ -224,7 +224,7 @@ export const register = async (req: Request, res: Response) => {
         phone: user.phone,
         role: user.role,
         emailVerified: false,
-        profileCompletion: 70
+        profileCompletion: cleanPhone ? 30 : 20
       }
     });
   } catch (error: any) {
@@ -463,7 +463,7 @@ export const login = async (req: Request, res: Response) => {
       return res.status(403).json({
         requiresOtp: true,
         email: user.email,
-        message: 'Email verification required. Please enter the 4-digit verification code sent to your email.'
+        message: 'Email verification required. Please enter the 6-digit verification code sent to your email.'
       });
     }
 
@@ -570,6 +570,7 @@ export const login = async (req: Request, res: Response) => {
         expectedSalary: cp?.expectedSalary || '',
         headline: extDetails.headline || '',
         bio: extDetails.bio || '',
+        experience: primaryResume ? (extDetails.experience || '') : '',
         education: primaryResume ? (extDetails.education || []) : [],
         experienceList: primaryResume ? (extDetails.experienceList || []) : [],
         projects: primaryResume ? (extDetails.projects || []) : [],
@@ -607,7 +608,7 @@ export const getMe = async (req: any, res: Response) => {
         candidateProfile: {
           include: {
             skills: true,
-            resumes: true
+            resumes: { orderBy: { createdAt: 'desc' } }
           }
         }
       }
@@ -646,6 +647,13 @@ export const getMe = async (req: any, res: Response) => {
       expectedSalary: cp?.expectedSalary || '',
       headline: extDetails.headline || '',
       bio: extDetails.bio || '',
+      experience: primaryResume ? (extDetails.experience || '') : '',
+      education: primaryResume ? (extDetails.education || []) : [],
+      experienceList: primaryResume ? (extDetails.experienceList || []) : [],
+      projects: primaryResume ? (extDetails.projects || []) : [],
+      certifications: primaryResume ? (extDetails.certifications || []) : [],
+      languages: primaryResume ? (extDetails.languages || []) : [],
+      links: primaryResume ? (extDetails.links || {}) : {},
       skills,
       resume: primaryResume?.fileUrl || null,
       resumeName: primaryResume?.fileName || null,

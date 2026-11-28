@@ -22,10 +22,13 @@ export interface ExperienceRecord {
 export interface CandidateExtendedProfile {
   headline?: string;
   bio?: string;
+  experience?: string;
+  manuallyEdited?: boolean;
+  skillsModified?: boolean;
   education: EducationRecord[];
   experienceList: ExperienceRecord[];
   certifications?: string[];
-  projects?: Array<{ title: string; description: string; tech: string; link?: string }>;
+  projects?: Array<{ title: string; description: string; tech?: string; link?: string }>;
   languages?: string[];
   links?: { github?: string; linkedin?: string; portfolio?: string };
   isPro?: boolean;
@@ -91,7 +94,7 @@ export const setCandidatePro = (emailOrId: string, isPro: boolean, plan: string 
   }
 };
 
-export const getCandidateExtendedDetails = (user: any, skills: string[] = [], notice?: string) => {
+export const getCandidateExtendedDetails = (user: any, skills: string[] = [], notice?: string): CandidateExtendedProfile => {
   const store = loadCandidateStore();
   const emailKey = (user?.email || '').toLowerCase().trim();
   const idKey = (user?.id || '').toLowerCase().trim();
@@ -107,11 +110,14 @@ export const getCandidateExtendedDetails = (user: any, skills: string[] = [], no
   return {
     headline: user?.headline || '',
     bio: user?.bio || '',
+    experience: '',
+    manuallyEdited: false,
+    skillsModified: false,
     education: [],
     experienceList: [],
     certifications: [],
     projects: [],
-    languages: ['English', 'Tamil'],
+    languages: [],
     links: {},
     isPro: isCandidatePro(emailKey) || isCandidatePro(idKey),
     subscriptionPlan: 'FREE',

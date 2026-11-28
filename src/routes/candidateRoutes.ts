@@ -25,11 +25,61 @@ const saveAlerts = (alerts: any[]) => {
 };
 
 import multer from 'multer';
-import { getCandidateExtendedDetails, isCandidatePro, setCandidatePro } from '../utils/candidateProfileStore';
+import { getCandidateExtendedDetails, isCandidatePro, saveCandidateProfile, setCandidatePro } from '../utils/candidateProfileStore';
 import { getParsedResumeForCandidate, parseResumeText, extractTextFromResumeBuffer } from '../utils/resumeParser';
 import { getCandidatePricingConfig } from '../services/subscriptionConfigService';
 
 const upload = multer({ storage: multer.memoryStorage() });
+
+const calculateProfileCompletion = (p: {
+  phone?: string | null;
+  headline?: string | null;
+  bio?: string | null;
+  location?: string | null;
+  workMode?: string | null;
+  noticePeriod?: string | null;
+  expectedSalary?: string | null;
+  skillsCount: number;
+  educationCount: number;
+  experienceCount: number;
+  hasResume: boolean;
+}) => {
+  let strength = 20;
+  if (p.phone) strength += 10;
+  if (p.headline || p.bio) strength += 10;
+  if (p.location || p.workMode || p.noticePeriod || p.expectedSalary) strength += 15;
+  if (p.skillsCount > 0) strength += 15;
+  if (p.educationCount > 0 || p.experienceCount > 0) strength += 10;
+  if (p.hasResume) strength += 20;
+  return Math.min(100, strength);
+};
+
+const syncCandidateSkills = async (candidateProfileId: string, skillNames: string[], replaceExisting: boolean) => {
+  const cleanNames = Array.from(new Set(skillNames.map(s => String(s).trim()).filter(Boolean)));
+  const skillIds: { id: string }[] = [];
+  for (const sName of cleanNames) {
+    try {
+      const skill = await prisma.skill.upsert({
+        where: { name: sName },
+        update: {},
+        create: { name: sName }
+      });
+      skillIds.push({ id: skill.id });
+    } catch {}
+  }
+  if (replaceExisting) {
+    await prisma.candidateProfile.update({
+      where: { id: candidateProfileId },
+      data: { skills: { set: skillIds } }
+    });
+  } else if (skillIds.length > 0) {
+    await prisma.candidateProfile.update({
+      where: { id: candidateProfileId },
+      data: { skills: { connect: skillIds } }
+    });
+  }
+  return cleanNames;
+};
 
 // Public: GET /api/v1/candidates/pricing & /api/candidates/pricing
 router.get('/pricing', (req: Request, res: Response) => {
@@ -102,15 +152,14 @@ router.get('/profile', async (req: Request, res: Response) => {
     let hasResume = !!(candidateProfile?.resumes && candidateProfile.resumes.length > 0);
     const uploadsDir = path.join(__dirname, '../../uploads');
 
-    // Auto-discover resume from uploads directory if not yet registered in database
-    if (!hasResume && fs.existsSync(uploadsDir)) {
+    // Auto-discover resume ONLY when stored in uploads folder with the candidate's explicit user.id prefix
+    if (!hasResume && fs.existsSync(uploadsDir) && user.id) {
       try {
         const files = fs.readdirSync(uploadsDir);
-        const namePart = (user.name || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+        const uidLower = user.id.toLowerCase();
         const matched = files.find(f => {
           const fl = f.toLowerCase();
-          return (namePart && namePart.length >= 3 && fl.includes(namePart) && (fl.endsWith('.pdf') || fl.endsWith('.docx') || fl.endsWith('.doc'))) ||
-                 (user.id && fl.includes(user.id.toLowerCase()));
+          return fl.startsWith(uidLower) && (fl.endsWith('.pdf') || fl.endsWith('.docx') || fl.endsWith('.doc'));
         });
         if (matched) {
           const autoResume = await prisma.resume.create({
@@ -129,24 +178,24 @@ router.get('/profile', async (req: Request, res: Response) => {
 
     const primaryResume = hasResume ? candidateProfile.resumes[0] : null;
     const cleanResumeName = primaryResume?.fileName ? decodeURIComponent(primaryResume.fileName) : null;
-    let skillNames = candidateProfile.skills ? candidateProfile.skills.map((s: any) => s.name) : [];
+    const skillNames = candidateProfile.skills ? candidateProfile.skills.map((s: any) => s.name) : [];
 
     // Dynamically parse candidate resume from uploads directory if available
     let parsedResume: any = null;
     if (hasResume) {
-      parsedResume = await getParsedResumeForCandidate(uploadsDir, user.id, primaryResume?.fileUrl || primaryResume?.fileName);
+      parsedResume = await getParsedResumeForCandidate(uploadsDir, user.id, primaryResume?.fileUrl || primaryResume?.fileName, user.name);
     }
 
     const extDetails = getCandidateExtendedDetails(user, skillNames, candidateProfile.noticePeriod);
 
-    // ONLY show extracted data if a real resume exists and was parsed! No mock data for fresh accounts!
-    const effectiveSkills = (hasResume && parsedResume?.skills && parsedResume.skills.length > 0)
-      ? parsedResume.skills
-      : (skillNames.length > 0 ? skillNames : []);
+    // ONLY populate extracted resume fields if a real resume exists and was parsed, OR saved manually by candidate
+    const effectiveSkills = (extDetails.skillsModified || skillNames.length > 0)
+      ? skillNames
+      : ((hasResume && parsedResume?.skills && parsedResume.skills.length > 0) ? parsedResume.skills : []);
 
     const effectiveExperience = (hasResume && parsedResume?.experience)
       ? parsedResume.experience
-      : ((candidateProfile as any).experience || '');
+      : (extDetails.experience || (candidateProfile as any).experience || '');
 
     const effectiveEducation = (hasResume && parsedResume?.education && parsedResume.education.length > 0)
       ? parsedResume.education
@@ -156,24 +205,50 @@ router.get('/profile', async (req: Request, res: Response) => {
       ? parsedResume.experienceList
       : (hasResume && extDetails.experienceList ? extDetails.experienceList : []);
 
-    const effectiveHeadline = (hasResume && parsedResume?.headline)
-      ? parsedResume.headline
-      : ((user as any).headline || extDetails.headline || (effectiveSkills.length > 0 ? `${effectiveSkills[0]} Specialist` : ''));
+    const effectiveHeadline = extDetails.manuallyEdited && extDetails.headline
+      ? extDetails.headline
+      : (hasResume && parsedResume?.headline)
+        ? parsedResume.headline
+        : ((user as any).headline || extDetails.headline || '');
 
-    const effectiveBio = (hasResume && parsedResume?.bio)
-      ? parsedResume.bio
-      : ((user as any).bio || extDetails.bio || '');
+    const effectiveBio = extDetails.manuallyEdited && extDetails.bio
+      ? extDetails.bio
+      : (hasResume && parsedResume?.bio)
+        ? parsedResume.bio
+        : ((user as any).bio || extDetails.bio || '');
 
     const effectiveProjects = (hasResume && parsedResume?.projects && parsedResume.projects.length > 0)
       ? parsedResume.projects
       : (hasResume && extDetails.projects ? extDetails.projects : []);
 
-    let strength = 20;
-    if (user.name) strength += 15;
-    if (user.phone) strength += 15;
-    if (candidateProfile.location) strength += 15;
-    if (effectiveSkills.length > 0) strength += 15;
-    if (hasResume) strength += 20;
+    const effectiveCertifications = (hasResume && parsedResume?.certifications && parsedResume.certifications.length > 0)
+      ? parsedResume.certifications
+      : (hasResume && extDetails.certifications ? extDetails.certifications : []);
+
+    const effectiveLanguages = (hasResume && parsedResume?.languages && parsedResume.languages.length > 0)
+      ? parsedResume.languages
+      : (hasResume && extDetails.languages ? extDetails.languages : []);
+
+    const effectiveLinks = (hasResume && parsedResume?.links && Object.keys(parsedResume.links).length > 0)
+      ? parsedResume.links
+      : (hasResume && extDetails.links ? extDetails.links : {});
+
+    const effectiveLocation = candidateProfile.location || (hasResume && parsedResume?.location ? parsedResume.location : '') || '';
+    const effectivePhone = user.phone || (hasResume && parsedResume?.phone ? parsedResume.phone : '') || '';
+
+    const strength = calculateProfileCompletion({
+      phone: effectivePhone,
+      headline: effectiveHeadline,
+      bio: effectiveBio,
+      location: effectiveLocation,
+      workMode: candidateProfile.workMode,
+      noticePeriod: candidateProfile.noticePeriod,
+      expectedSalary: candidateProfile.expectedSalary,
+      skillsCount: effectiveSkills.length,
+      educationCount: effectiveEducation.length,
+      experienceCount: effectiveExperienceList.length,
+      hasResume
+    });
 
     const isPro = isCandidatePro(user.email) || isCandidatePro(user.id);
     const subscriptionPlan = extDetails.subscriptionPlan || (isPro ? 'PRO_MONTHLY' : 'FREE');
@@ -183,10 +258,11 @@ router.get('/profile', async (req: Request, res: Response) => {
       id: user.id,
       name: user.name,
       email: user.email,
-      phone: user.phone || '',
+      phone: effectivePhone,
       role: user.role,
-      location: candidateProfile.location || '',
+      location: effectiveLocation,
       workMode: candidateProfile.workMode || '',
+      workPreference: candidateProfile.workMode || '',
       noticePeriod: candidateProfile.noticePeriod || '',
       expectedSalary: candidateProfile.expectedSalary || '',
       skills: effectiveSkills,
@@ -194,10 +270,10 @@ router.get('/profile', async (req: Request, res: Response) => {
       bio: effectiveBio,
       education: effectiveEducation,
       experienceList: effectiveExperienceList,
-      certifications: extDetails.certifications || [],
+      certifications: effectiveCertifications,
       projects: effectiveProjects,
-      languages: extDetails.languages || ['English', 'Tamil'],
-      links: extDetails.links || {},
+      languages: effectiveLanguages,
+      links: effectiveLinks,
       headline: effectiveHeadline,
       resume: primaryResume?.fileUrl || null,
       resumeName: cleanResumeName,
@@ -273,10 +349,18 @@ router.put('/profile', upload.any(), async (req: Request, res: Response) => {
       return res.status(404).json({ message: 'Candidate not found' });
     }
 
-    // Update User record
+    // Update User record (safely check phone uniqueness before updating)
     const userUpdates: any = {};
-    if (name) userUpdates.name = name;
-    if (phone) userUpdates.phone = phone;
+    if (name !== undefined && String(name).trim()) userUpdates.name = String(name).trim();
+    if (phone !== undefined && String(phone).trim() !== (user.phone || '')) {
+      const cleanPhone = String(phone).trim() || null;
+      if (cleanPhone) {
+        const collision = await prisma.user.findFirst({ where: { phone: cleanPhone, id: { not: user.id } } });
+        if (!collision) userUpdates.phone = cleanPhone;
+      } else {
+        userUpdates.phone = null;
+      }
+    }
     if (Object.keys(userUpdates).length > 0) {
       user = await prisma.user.update({
         where: { id: user.id },
@@ -301,39 +385,33 @@ router.put('/profile', upload.any(), async (req: Request, res: Response) => {
     candidateProfile = await prisma.candidateProfile.update({
       where: { id: candidateProfile.id },
       data: {
-        location: location !== undefined ? location : candidateProfile.location,
-        workMode: workMode !== undefined ? workMode : candidateProfile.workMode,
-        noticePeriod: noticePeriod !== undefined ? noticePeriod : candidateProfile.noticePeriod,
-        expectedSalary: expectedSalary !== undefined ? expectedSalary : candidateProfile.expectedSalary
+        location: location !== undefined ? (location || null) : candidateProfile.location,
+        workMode: workMode !== undefined ? (workMode || null) : candidateProfile.workMode,
+        noticePeriod: noticePeriod !== undefined ? (noticePeriod || null) : candidateProfile.noticePeriod,
+        expectedSalary: expectedSalary !== undefined ? (expectedSalary || null) : candidateProfile.expectedSalary
       },
       include: { skills: true, resumes: { orderBy: { createdAt: 'desc' } } }
     });
 
-    // Update skills if provided
+    // Parse manual skills array/string if provided
     let rawSkillsList: string[] = [];
-    if (Array.isArray(skills)) rawSkillsList = skills;
-    else if (typeof skills === 'string' && skills.trim()) rawSkillsList = skills.split(',').map(s => s.trim()).filter(Boolean);
+    const skillsProvided = skills !== undefined;
+    if (Array.isArray(skills)) {
+      rawSkillsList = skills.map(s => String(s).trim()).filter(Boolean);
+    } else if (typeof skills === 'string') {
+      rawSkillsList = skills.split(',').map(s => s.trim()).filter(Boolean);
+    }
 
-    for (const skillName of rawSkillsList) {
-      try {
-        const sName = String(skillName).trim();
-        if (!sName) continue;
-        const skill = await prisma.skill.upsert({
-          where: { name: sName },
-          update: {},
-          create: { name: sName }
-        });
-        await prisma.candidateProfile.update({
-          where: { id: candidateProfile.id },
-          data: { skills: { connect: { id: skill.id } } }
-        });
-      } catch (e) {}
+    if (skillsProvided) {
+      await syncCandidateSkills(candidateProfile.id, rawSkillsList, true);
     }
 
     // Check if resume file was uploaded in request
     const uploadedFile = (req.files as any[])?.[0];
     let createdResume = null;
     let parsedResumeData: any = null;
+    const existingExt = getCandidateExtendedDetails(user, candidateProfile.skills.map(s => s.name), candidateProfile.noticePeriod || undefined);
+
     if (uploadedFile && uploadedFile.buffer) {
       const cleanOriginalName = decodeURIComponent(uploadedFile.originalname || 'Resume.pdf').replace(/%20/g, ' ');
       const uploadsDir = path.join(__dirname, '../../uploads');
@@ -347,6 +425,11 @@ router.put('/profile', upload.any(), async (req: Request, res: Response) => {
         console.warn('Error writing uploaded resume to disk:', e);
       }
 
+      await prisma.resume.updateMany({
+        where: { candidateId: candidateProfile.id },
+        data: { isPrimary: false }
+      });
+
       createdResume = await prisma.resume.create({
         data: {
           candidateId: candidateProfile.id,
@@ -356,29 +439,65 @@ router.put('/profile', upload.any(), async (req: Request, res: Response) => {
         }
       });
 
-      // Extract text and parse resume immediately
+      // Extract text and parse resume immediately, then persist parsed details
       try {
         const rawText = await extractTextFromResumeBuffer(uploadedFile.buffer, cleanOriginalName);
         parsedResumeData = parseResumeText(rawText, user.name);
+
         if (parsedResumeData?.skills && parsedResumeData.skills.length > 0) {
-          rawSkillsList = Array.from(new Set([...rawSkillsList, ...parsedResumeData.skills]));
-          for (const sName of parsedResumeData.skills) {
-            try {
-              const skill = await prisma.skill.upsert({
-                where: { name: sName },
-                update: {},
-                create: { name: sName }
-              });
-              await prisma.candidateProfile.update({
-                where: { id: candidateProfile.id },
-                data: { skills: { connect: { id: skill.id } } }
-              });
-            } catch (e) {}
+          const combined = skillsProvided
+            ? Array.from(new Set([...rawSkillsList, ...parsedResumeData.skills]))
+            : parsedResumeData.skills;
+          rawSkillsList = await syncCandidateSkills(candidateProfile.id, combined, true);
+        }
+
+        // Fill empty DB location/phone directly from parsed resume
+        if (!candidateProfile.location && parsedResumeData?.location) {
+          candidateProfile = await prisma.candidateProfile.update({
+            where: { id: candidateProfile.id },
+            data: { location: parsedResumeData.location },
+            include: { skills: true, resumes: { orderBy: { createdAt: 'desc' } } }
+          });
+        }
+        if (!user.phone && parsedResumeData?.phone) {
+          const collision = await prisma.user.findFirst({ where: { phone: parsedResumeData.phone, id: { not: user.id } } });
+          if (!collision) {
+            user = await prisma.user.update({ where: { id: user.id }, data: { phone: parsedResumeData.phone } });
           }
         }
+
+        // Persist parsed details into candidate profile store (preserving Pro status)
+        const updatedExt = {
+          ...existingExt,
+          headline: parsedResumeData.headline || existingExt.headline || '',
+          bio: parsedResumeData.bio || existingExt.bio || '',
+          experience: parsedResumeData.experience || '',
+          manuallyEdited: false,
+          skillsModified: skillsProvided,
+          education: parsedResumeData.education || [],
+          experienceList: parsedResumeData.experienceList || [],
+          projects: parsedResumeData.projects || [],
+          certifications: parsedResumeData.certifications || [],
+          languages: parsedResumeData.languages || [],
+          links: parsedResumeData.links || {}
+        };
+        saveCandidateProfile(user.email, updatedExt);
+        saveCandidateProfile(user.id, updatedExt);
       } catch (parseErr) {
         console.warn('Error parsing uploaded resume in PUT /profile:', parseErr);
       }
+    } else if (headline !== undefined || bio !== undefined || experience !== undefined || skillsProvided) {
+      // Persist manual edits cleanly
+      const updatedExt = {
+        ...existingExt,
+        ...(headline !== undefined ? { headline: String(headline).trim() } : {}),
+        ...(bio !== undefined ? { bio: String(bio).trim() } : {}),
+        ...(experience !== undefined ? { experience: String(experience).trim() } : {}),
+        ...(headline !== undefined || bio !== undefined || experience !== undefined ? { manuallyEdited: true } : {}),
+        ...(skillsProvided ? { skillsModified: true } : {})
+      };
+      saveCandidateProfile(user.email, updatedExt);
+      saveCandidateProfile(user.id, updatedExt);
     }
 
     if (isPro !== undefined) {
@@ -387,8 +506,40 @@ router.put('/profile', upload.any(), async (req: Request, res: Response) => {
       setCandidatePro(user.id, proBool, subscriptionPlan || 'PRO_MONTHLY');
     }
 
-    const latestResume = createdResume || candidateProfile.resumes?.[0] || null;
+    // Refresh final DB state so returned skills & resumes match persisted records
+    const finalProfile = await prisma.candidateProfile.findUnique({
+      where: { id: candidateProfile.id },
+      include: { skills: true, resumes: { orderBy: { createdAt: 'desc' } } }
+    });
+    const latestExt = getCandidateExtendedDetails(user, [], finalProfile?.noticePeriod || undefined);
+    const latestResume = createdResume || finalProfile?.resumes?.[0] || null;
+    const finalSkills = finalProfile?.skills?.map(s => s.name) || rawSkillsList;
     const finalIsPro = isCandidatePro(user.email) || isCandidatePro(user.id);
+    const finalPlan = latestExt.subscriptionPlan || (finalIsPro ? 'PRO_MONTHLY' : 'FREE');
+
+    const finalHeadline = parsedResumeData?.headline ?? (headline !== undefined ? String(headline).trim() : latestExt.headline || '');
+    const finalBio = parsedResumeData?.bio ?? (bio !== undefined ? String(bio).trim() : latestExt.bio || '');
+    const finalExp = parsedResumeData?.experience ?? (experience !== undefined ? String(experience).trim() : latestExt.experience || '');
+    const finalEdu = parsedResumeData?.education ?? latestExt.education ?? [];
+    const finalExpList = parsedResumeData?.experienceList ?? latestExt.experienceList ?? [];
+    const finalProjects = parsedResumeData?.projects ?? latestExt.projects ?? [];
+    const finalCerts = parsedResumeData?.certifications ?? latestExt.certifications ?? [];
+    const finalLangs = parsedResumeData?.languages ?? latestExt.languages ?? [];
+    const finalLinks = parsedResumeData?.links ?? latestExt.links ?? {};
+
+    const finalStrength = calculateProfileCompletion({
+      phone: user.phone,
+      headline: finalHeadline,
+      bio: finalBio,
+      location: finalProfile?.location,
+      workMode: finalProfile?.workMode,
+      noticePeriod: finalProfile?.noticePeriod,
+      expectedSalary: finalProfile?.expectedSalary,
+      skillsCount: finalSkills.length,
+      educationCount: finalEdu.length,
+      experienceCount: finalExpList.length,
+      hasResume: !!latestResume
+    });
 
     return res.status(200).json({
       success: true,
@@ -396,21 +547,30 @@ router.put('/profile', upload.any(), async (req: Request, res: Response) => {
       data: {
         id: user.id,
         name: user.name,
+        email: user.email,
         phone: user.phone || '',
-        location: candidateProfile.location || '',
-        workMode: candidateProfile.workMode || '',
-        noticePeriod: candidateProfile.noticePeriod || '',
-        expectedSalary: candidateProfile.expectedSalary || '',
-        skills: rawSkillsList.length > 0 ? rawSkillsList : candidateProfile.skills.map((s: any) => s.name),
-        experience: parsedResumeData?.experience || (candidateProfile as any).experience,
-        education: parsedResumeData?.education,
-        experienceList: parsedResumeData?.experienceList,
-        headline: parsedResumeData?.headline,
-        bio: parsedResumeData?.bio,
+        role: user.role,
+        location: finalProfile?.location || '',
+        workMode: finalProfile?.workMode || '',
+        workPreference: finalProfile?.workMode || '',
+        noticePeriod: finalProfile?.noticePeriod || '',
+        expectedSalary: finalProfile?.expectedSalary || '',
+        skills: finalSkills,
+        experience: finalExp,
+        education: finalEdu,
+        experienceList: finalExpList,
+        projects: finalProjects,
+        certifications: finalCerts,
+        languages: finalLangs,
+        links: finalLinks,
+        headline: finalHeadline,
+        bio: finalBio,
         resume: latestResume?.fileUrl || null,
         resumeName: latestResume?.fileName ? decodeURIComponent(latestResume.fileName) : null,
+        profileCompletion: finalStrength,
         isPro: finalIsPro,
-        subscriptionPlan: finalIsPro ? (subscriptionPlan || 'PRO_MONTHLY') : 'FREE'
+        subscriptionPlan: finalPlan,
+        proExpiresAt: latestExt.proExpiresAt
       }
     });
   } catch (error) {
@@ -460,7 +620,7 @@ router.post('/activate-pro', async (req: Request, res: Response) => {
 });
 
 // 2. POST /api/v1/candidates/resume - Resume Upload & Intelligent Parsing
-router.post('/resume', async (req: Request, res: Response) => {
+router.post('/resume', upload.any(), async (req: Request, res: Response) => {
   try {
     const { userId, email, fileName, fileUrl, rawText, parsedSkills, experience, education, location } = req.body;
 
@@ -472,7 +632,6 @@ router.post('/resume', async (req: Request, res: Response) => {
     }
 
     if (!user) {
-      // Find candidate from latest registered user
       user = await prisma.user.findFirst({
         where: { role: 'CANDIDATE' },
         orderBy: { createdAt: 'desc' }
@@ -493,51 +652,12 @@ router.post('/resume', async (req: Request, res: Response) => {
       });
     }
 
-    // Default parsed skills if not sent
-    const extractedSkills: string[] = Array.isArray(parsedSkills) && parsedSkills.length > 0
-      ? parsedSkills
-      : ['Python', 'PostgreSQL', 'REST APIs', 'FastAPI / Django', 'Git', 'Docker'];
-
-    // Update candidate profile
-    await prisma.candidateProfile.update({
-      where: { id: candidateProfile.id },
-      data: {
-        location: location || 'Chennai, India',
-        workMode: 'Hybrid / Remote',
-        noticePeriod: 'Immediate to 15 Days',
-        expectedSalary: '₹6,00,000 - ₹12,00,000 PA'
-      }
-    });
-
-    // Create or find skills and connect to candidate profile
-    for (const skillName of extractedSkills) {
-      try {
-        const sName = String(skillName).trim();
-        if (!sName) continue;
-        const skill = await prisma.skill.upsert({
-          where: { name: sName },
-          update: {},
-          create: { name: sName }
-        });
-        await prisma.candidateProfile.update({
-          where: { id: candidateProfile.id },
-          data: {
-            skills: {
-              connect: { id: skill.id }
-            }
-          }
-        });
-      } catch (skillErr: any) {
-        console.warn('Skill connect notice:', skillErr?.message);
-      }
-    }
-
-    // Create Resume entry
     const uploadedFile = (req.files as any[])?.[0] || (req as any).file;
-    const cleanFileName = fileName 
-      ? decodeURIComponent(fileName).replace(/%20/g, ' ') 
+    const cleanFileName = fileName
+      ? decodeURIComponent(fileName).replace(/%20/g, ' ')
       : (uploadedFile?.originalname ? decodeURIComponent(uploadedFile.originalname).replace(/%20/g, ' ') : 'Resume.pdf');
 
+    let extractedText = rawText ? String(rawText) : '';
     let savedFileUrl = fileUrl || '';
     if (uploadedFile && uploadedFile.buffer) {
       const uploadsDir = path.join(__dirname, '../../uploads');
@@ -551,9 +671,32 @@ router.post('/resume', async (req: Request, res: Response) => {
         console.warn('Error saving file buffer:', e);
       }
       savedFileUrl = `/api/resumes/${safeDiskName}`;
+      extractedText = await extractTextFromResumeBuffer(uploadedFile.buffer, cleanFileName);
     } else if (!savedFileUrl || savedFileUrl.includes('storage.jobbuffer.in')) {
       savedFileUrl = `/api/resumes/${encodeURIComponent(cleanFileName)}`;
     }
+
+    const parsedResume = extractedText ? parseResumeText(extractedText, user.name) : null;
+    const extractedSkills: string[] = (parsedResume?.skills && parsedResume.skills.length > 0)
+      ? parsedResume.skills
+      : (Array.isArray(parsedSkills) ? parsedSkills : []);
+
+    const effectiveLoc = location || parsedResume?.location || candidateProfile.location || null;
+    if (effectiveLoc !== candidateProfile.location) {
+      await prisma.candidateProfile.update({
+        where: { id: candidateProfile.id },
+        data: { location: effectiveLoc }
+      });
+    }
+
+    if (extractedSkills.length > 0) {
+      await syncCandidateSkills(candidateProfile.id, extractedSkills, true);
+    }
+
+    await prisma.resume.updateMany({
+      where: { candidateId: candidateProfile.id },
+      data: { isPrimary: false }
+    });
 
     const resume = await prisma.resume.create({
       data: {
@@ -564,24 +707,63 @@ router.post('/resume', async (req: Request, res: Response) => {
       }
     });
 
+    const existingExt = getCandidateExtendedDetails(user, extractedSkills, candidateProfile.noticePeriod || undefined);
+    const updatedExt = {
+      ...existingExt,
+      headline: parsedResume?.headline || existingExt.headline || '',
+      bio: parsedResume?.bio || existingExt.bio || '',
+      experience: parsedResume?.experience || experience || '',
+      manuallyEdited: false,
+      education: parsedResume?.education || (education ? [{ degree: String(education), institution: '', year: '' }] : []),
+      experienceList: parsedResume?.experienceList || [],
+      projects: parsedResume?.projects || [],
+      certifications: parsedResume?.certifications || [],
+      languages: parsedResume?.languages || [],
+      links: parsedResume?.links || {}
+    };
+    saveCandidateProfile(user.email, updatedExt);
+    saveCandidateProfile(user.id, updatedExt);
+
     const parsedData = {
       name: user.name,
       email: user.email,
-      phone: user.phone || '',
-      experience: experience || '',
-      education: education || '',
+      phone: user.phone || parsedResume?.phone || '',
+      headline: updatedExt.headline,
+      experience: updatedExt.experience,
+      education: updatedExt.education,
+      experienceList: updatedExt.experienceList,
+      projects: updatedExt.projects,
+      certifications: updatedExt.certifications,
+      languages: updatedExt.languages,
+      links: updatedExt.links,
+      location: effectiveLoc || '',
       skills: extractedSkills,
-      summary: ''
+      summary: updatedExt.bio,
+      bio: updatedExt.bio
     };
 
-    console.log(`[RESUME PARSED] Candidate ${user.name} uploaded ${resume.fileName}`);
+    const strength = calculateProfileCompletion({
+      phone: parsedData.phone,
+      headline: parsedData.headline,
+      bio: parsedData.bio,
+      location: parsedData.location,
+      workMode: candidateProfile.workMode,
+      noticePeriod: candidateProfile.noticePeriod,
+      expectedSalary: candidateProfile.expectedSalary,
+      skillsCount: extractedSkills.length,
+      educationCount: updatedExt.education.length,
+      experienceCount: updatedExt.experienceList.length,
+      hasResume: true
+    });
+
+    console.log(`[RESUME PARSED] Candidate ${user.name} uploaded ${resume.fileName} (${extractedSkills.length} skills)`);
 
     return res.status(201).json({
       success: true,
       message: 'Resume uploaded and parsed successfully!',
       resume,
       parsedData,
-      profileCompletion: 100
+      profileCompletion: strength
     });
   } catch (error) {
     console.error('Error uploading/parsing resume:', error);
@@ -932,7 +1114,7 @@ router.post(['/saved-jobs/:jobId', '/jobs/saved/:jobId'], async (req: Request, r
     let cp = await prisma.candidateProfile.findUnique({ where: { userId: targetUserId } });
     if (!cp) {
       cp = await prisma.candidateProfile.create({
-        data: { userId: targetUserId, location: 'Chennai, India' }
+        data: { userId: targetUserId }
       });
     }
 

@@ -640,25 +640,26 @@ router.post('/:id/apply', async (req, res) => {
       });
     }
 
-    // Determine candidate details with intelligent defaults
-    const finalLocation = location || currentLocation || candidateProfile.location || 'Chennai, India';
-    const finalWorkMode = workMode || workPreference || candidateProfile.workMode || 'Hybrid / Remote';
-    const finalNotice = noticePeriod || candidateProfile.noticePeriod || 'Immediate to 15 Days';
-    const finalSalary = expectedSalary || expectedCTC || candidateProfile.expectedSalary || '₹6,00,000 - ₹12,00,000 PA';
+    // Only persist candidate preference fields that were explicitly provided
+    const finalLocation = location || currentLocation || candidateProfile.location || null;
+    const finalWorkMode = workMode || workPreference || candidateProfile.workMode || null;
+    const finalNotice = noticePeriod || candidateProfile.noticePeriod || null;
+    const finalSalary = expectedSalary || expectedCTC || candidateProfile.expectedSalary || null;
 
-    // Update profile fields
-    candidateProfile = await prisma.candidateProfile.update({
-      where: { id: candidateProfile.id },
-      data: {
-        location: finalLocation,
-        workMode: finalWorkMode,
-        noticePeriod: finalNotice,
-        expectedSalary: finalSalary
-      },
-      include: { skills: true, resumes: true }
-    });
+    if (finalLocation !== candidateProfile.location || finalWorkMode !== candidateProfile.workMode || finalNotice !== candidateProfile.noticePeriod || finalSalary !== candidateProfile.expectedSalary) {
+      candidateProfile = await prisma.candidateProfile.update({
+        where: { id: candidateProfile.id },
+        data: {
+          location: finalLocation,
+          workMode: finalWorkMode,
+          noticePeriod: finalNotice,
+          expectedSalary: finalSalary
+        },
+        include: { skills: true, resumes: true }
+      });
+    }
 
-    // Process and associate candidate skills
+    // Process and associate explicitly supplied candidate skills
     let rawSkillsList: string[] = [];
     if (Array.isArray(skills)) {
       rawSkillsList = skills;
@@ -666,19 +667,6 @@ router.post('/:id/apply', async (req, res) => {
       rawSkillsList = skills.split(',').map(s => s.trim()).filter(Boolean);
     } else if (typeof keyTechStack === 'string' && keyTechStack.trim()) {
       rawSkillsList = keyTechStack.split(',').map(s => s.trim()).filter(Boolean);
-    }
-
-    // If no skills sent and candidate currently has none, inherit from the job skills or default
-    if (rawSkillsList.length === 0 && candidateProfile.skills.length === 0) {
-      const jobWithSkills = await prisma.job.findUnique({
-        where: { id: jobId },
-        include: { skills: { include: { skill: true } } }
-      });
-      if (jobWithSkills?.skills && jobWithSkills.skills.length > 0) {
-        rawSkillsList = jobWithSkills.skills.map(js => js.skill.name);
-      } else {
-        rawSkillsList = ['Python', 'PostgreSQL', 'REST APIs', 'FastAPI', 'Docker', 'React'];
-      }
     }
 
     // Connect skills

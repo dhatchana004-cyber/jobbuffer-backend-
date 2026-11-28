@@ -6,6 +6,7 @@ import path from 'path';
 import fs from 'fs';
 import { jobvettaService, getCompanyLogo } from '../services/jobvettaService';
 import { isCandidatePro } from '../utils/candidateProfileStore';
+import { extractTextFromResumeBuffer, parseResumeText } from '../utils/resumeParser';
 
 const router = Router();
 
@@ -406,164 +407,36 @@ router.post('/parse-resume', upload.any(), async (req, res) => {
       return res.status(400).json({ success: false, message: 'No resume file uploaded' });
     }
 
-    let text = '';
-    const originalName = String(uploadedFile.originalname || uploadedFile.name || '').toLowerCase();
-    const mime = String(uploadedFile.mimetype || '').toLowerCase();
+    const originalName = String(uploadedFile.originalname || uploadedFile.name || 'Resume.pdf');
+    const text = await extractTextFromResumeBuffer(uploadedFile.buffer, originalName);
+    const parsed = parseResumeText(text);
 
-    try {
-      if (originalName.endsWith('.pdf') || mime.includes('pdf')) {
-        const pdfParse = require('pdf-parse');
-        const data = await pdfParse(uploadedFile.buffer);
-        text = data.text || '';
-      } else if (originalName.endsWith('.docx') || originalName.endsWith('.doc') || mime.includes('word')) {
-        const mammoth = require('mammoth');
-        const data = await mammoth.extractRawText({ buffer: uploadedFile.buffer });
-        text = data.value || '';
-      } else {
-        text = uploadedFile.buffer.toString('utf-8');
-      }
-    } catch (parseErr: any) {
-      console.warn('PDF/DOCX buffer extraction warning:', parseErr?.message);
-      text = uploadedFile.buffer.toString('utf-8');
-    }
-
-    console.log('--- Resume parsed, length:', text.length, 'file:', originalName, '---');
-
-    const lines = text.split('\n').map(l => l.replace(/\t/g, ' ').trim()).filter(l => l.length > 0);
-
-    // 1. EXTRACT FULL NAME
-    let fullName = '';
-    const skipHeaderRegex = /^(resume|curriculum vitae|cv|profile|summary|objective|career objective|personal info|contact|details|about me|about|declaration|technical skills|skills|certifications|internship|projects|education|experience|languages|achievements)$/i;
-    const titleRegex = /developer|engineer|programmer|designer|manager|consultant|analyst|architect|specialist|lead|senior|junior|intern|fresher/i;
-
-    for (const line of lines) {
-      if (skipHeaderRegex.test(line)) continue;
-      if (/address|chennai|india|tamil\s*nadu|b\.tech|b\.e|mca|degree|phone|email/i.test(line)) continue;
-      if (titleRegex.test(line)) continue;
-      if (line.length >= 3 && line.length < 40 && !line.includes('@') && !line.includes('+91') && !line.includes('http') && !/\d{4,}/.test(line)) {
-        fullName = line.replace(/^Name\s*[:\-]?\s*/i, '').trim();
-        fullName = fullName.replace(/([a-z])([A-Z])/g, '$1 $2');
-        break;
-      }
-    }
-
-    if (!fullName) {
-      const cleanFileName = (uploadedFile.originalname || '').replace(/\.[^/.]+$/, '').replace(/[\-_]+/g, ' ').trim();
-      fullName = cleanFileName || 'Candidate Applicant';
-    }
-
-    // 2. EXTRACT EMAIL
-    const emailMatch = text.match(/([a-zA-Z0-9._+-]+@[a-zA-Z0-9._-]+\.(?:com|in|org|net|co|edu|mil|gov|io|tech|dev))/i);
-    const email = emailMatch ? emailMatch[0].trim() : '';
-
-    // 3. EXTRACT PHONE
-    const phoneMatch = text.match(/(?:\+91[\s\-]?)?[6-9]\d{4}[\s\-]?\d{5}/) ||
-      text.match(/(?:\+\d{1,3}[\s\-]?)?\(?\d{3}\)?[\s\-]?\d{3}[\s\-]?\d{4}/);
-    const phone = phoneMatch ? phoneMatch[0].trim() : '';
-
-    // 4. EXTRACT EXPERIENCE
-    let totalExperience = '1-2 Years Experience';
-    if (/(fresher|entry[\s-]?level|seeking an entry|0\s*years?|no experience|aspiring|graduate)/i.test(text)) {
-      totalExperience = 'Fresher (0-1 Yrs)';
-    } else {
-      const expMatch = text.match(/(\d+(?:\.\d+)?)\+?\s*(?:years?|yrs?)[\s\-]*(?:of\s+)?(?:experience|exp)/i) ||
-        text.match(/(?:experience|exp)[\s:.\-]*(\d+(?:\.\d+)?)\+?\s*(?:years?|yrs?)/i) ||
-        text.match(/(\d+(?:\.\d+)?)\+?\s*(?:years?|yrs?)/i);
-      if (expMatch) {
-        const yrs = parseFloat(expMatch[1]);
-        if (yrs >= 5) totalExperience = '5+ Years Experience';
-        else if (yrs >= 3) totalExperience = '3-5 Years Experience';
-        else if (yrs >= 1) totalExperience = `${yrs}+ Years Experience`;
-      }
-    }
-
-    // 5. EXTRACT LOCATION
-    let location = 'Chennai, India';
-    const cityMatches = text.match(/\b(Chennai|Bangalore|Bengaluru|Hyderabad|Mumbai|Pune|Coimbatore|Delhi|Noida|Gurgaon|Kochi|Tiruchirappalli|Madurai|Salem)\b/i);
-    if (cityMatches) {
-      location = `${cityMatches[0]}, India`;
-    }
-
-    // 6. EXTRACT HIGHEST QUALIFICATION
-    let highestQualification = 'B.Tech / B.E Computer Science';
-    const qualMatchSafe = text.match(/\b(Bachelors?|Masters?|B\.Sc|M\.Sc|B\.Com|M\.Com|B\.Tech|M\.Tech|MBA|MCA|BCA|BBA|Ph\.?D|Diploma)\b(?:\s+(?:of|in))?(?:[\s\w,.'&]{1,40}(?:Engineering|Technology|Science|Arts|Commerce|Business|Computer|IT|Information|Application|Management))?/i);
-    const qualMatchDots = text.match(/\b(B\.E\.|B\.E|B\.A\.|B\.A|M\.E\.|M\.E|M\.A\.|M\.A)\b(?:\s+(?:of|in))?(?:[\s\w,.'&]{1,40}(?:Engineering|Technology|Science|Arts|Commerce|Business|Computer|IT|Information|Application|Management))?/i);
-    const finalQual = qualMatchSafe || qualMatchDots;
-    if (finalQual) {
-      highestQualification = finalQual[0].replace(/[\r\n]+/g, ' ').replace(/\s+/g, ' ').trim();
-    }
-
-    // 7. EXTRACT TECH STACK & SKILLS
-    const techCatalog = {
-      'JavaScript': /\bjavascript\b/i,
-      'TypeScript': /\btypescript\b/i,
-      'React.js': /\breact(\.js)?\b/i,
-      'React Native': /\breact[\s\-]?native\b/i,
-      'Node.js': /\bnode(\.js)?\b/i,
-      'Express.js': /\bexpress(\.js)?\b/i,
-      'Python': /\bpython\b/i,
-      'Django': /\bdjango\b/i,
-      'FastAPI': /\bfastapi\b/i,
-      'Flask': /\bflask\b/i,
-      'Java': /\bjava\b(?!\s*script)/i,
-      'Spring Boot': /\bspring[\s\-]?boot\b/i,
-      'C++': /\bc\+\+/i,
-      'C#': /\bc#/i,
-      'PostgreSQL': /\bpostgres(ql)?\b/i,
-      'MySQL': /\bmysql\b/i,
-      'MongoDB': /\bmongodb\b/i,
-      'Redis': /\bredis\b/i,
-      'Docker': /\bdocker\b/i,
-      'Kubernetes': /\b(kubernetes|k8s)\b/i,
-      'AWS': /\baws\b|\bamazon web services\b/i,
-      'Azure': /\bazure\b/i,
-      'GCP': /\bgcp\b|\bgoogle cloud\b/i,
-      'Git': /\bgit\b(?!\s*hub)/i,
-      'GitHub': /\bgithub\b/i,
-      'REST APIs': /\brest(ful)?[\s\-]*(apis?|services?)?/i,
-      'GraphQL': /\bgraphql\b/i,
-      'CI/CD': /\bci\/?cd\b/i,
-      'Linux': /\blinux\b/i,
-      'SQL': /\bsql\b/i,
-      'HTML/CSS': /\b(html5?|css3?)\b/i,
-      'Tailwind CSS': /\btailwind\b/i,
-      'Next.js': /\bnext(\.js)?\b/i,
-      'Redux': /\bredux\b/i,
-      'Angular': /\bangular\b/i,
-      'Vue.js': /\bvue(\.js)?\b/i,
-      'Cybersecurity': /\b(cybersecurity|siem|soc|splunk|penetration testing|ceh|cissp)\b/i,
-    };
-
-    const foundSkills = [];
-    for (const [skillName, regex] of Object.entries(techCatalog)) {
-      if (regex.test(text)) {
-        foundSkills.push(skillName);
-      }
-    }
-
-    const finalSkills = foundSkills.length > 0 ? foundSkills : ['JavaScript', 'TypeScript', 'React.js', 'Node.js', 'SQL', 'Git'];
-
-    // 8. EXTRACT SUMMARY
-    let summary = '';
-    const summaryMatch = text.match(/(?:summary|objective|profile|about me)[\s:.\n\-]+([^\n\r]{20,250})/i);
-    if (summaryMatch && summaryMatch[1].trim().length > 25) {
-      summary = summaryMatch[1].trim();
-    } else {
-      summary = `Engineering candidate with proven technical background in ${finalSkills.slice(0, 4).join(', ')}. Strong problem solver with high dedication to quality delivery.`;
-    }
+    const eduFirst = parsed.education?.[0];
+    const highestQualification = eduFirst
+      ? [eduFirst.degree, eduFirst.institution, eduFirst.year].filter(Boolean).join(' • ')
+      : '';
 
     const parsedResult = {
-      fullName,
-      email,
-      phone,
+      fullName: parsed.name || '',
+      email: parsed.email || '',
+      phone: parsed.phone || '',
+      headline: parsed.headline || '',
       highestQualification,
-      totalExperience,
-      currentLocation: location,
-      location,
-      keyTechStack: finalSkills,
-      skills: finalSkills,
-      summary,
-      rawSkillString: finalSkills.join(', ')
+      education: parsed.education || [],
+      totalExperience: parsed.experience || '',
+      experience: parsed.experience || '',
+      experienceList: parsed.experienceList || [],
+      projects: parsed.projects || [],
+      certifications: parsed.certifications || [],
+      languages: parsed.languages || [],
+      links: parsed.links || {},
+      currentLocation: parsed.location || '',
+      location: parsed.location || '',
+      keyTechStack: parsed.skills || [],
+      skills: parsed.skills || [],
+      summary: parsed.bio || '',
+      bio: parsed.bio || '',
+      rawSkillString: (parsed.skills || []).join(', ')
     };
 
     return res.status(200).json({
@@ -730,21 +603,23 @@ router.post('/', upload.any(), async (req, res) => {
       });
     }
 
-    const finalLoc = currentLocation || location || candidateProfile.location || 'Chennai, India';
-    const finalNotice = noticePeriod || candidateProfile.noticePeriod || 'Immediate to 15 Days';
-    const finalSalary = expectedCTC || expectedSalary || candidateProfile.expectedSalary || '₹6,00,000 - ₹12,00,000 PA';
-    const finalWorkMode = workMode || candidateProfile.workMode || 'Hybrid / Remote';
+    const finalLoc = currentLocation || location || candidateProfile.location || null;
+    const finalNotice = noticePeriod || candidateProfile.noticePeriod || null;
+    const finalSalary = expectedCTC || expectedSalary || candidateProfile.expectedSalary || null;
+    const finalWorkMode = workMode || candidateProfile.workMode || null;
 
-    candidateProfile = await prisma.candidateProfile.update({
-      where: { id: candidateProfile.id },
-      data: {
-        location: finalLoc,
-        noticePeriod: finalNotice,
-        expectedSalary: finalSalary,
-        workMode: finalWorkMode
-      },
-      include: { skills: true, resumes: true }
-    });
+    if (finalLoc !== candidateProfile.location || finalNotice !== candidateProfile.noticePeriod || finalSalary !== candidateProfile.expectedSalary || finalWorkMode !== candidateProfile.workMode) {
+      candidateProfile = await prisma.candidateProfile.update({
+        where: { id: candidateProfile.id },
+        data: {
+          location: finalLoc,
+          noticePeriod: finalNotice,
+          expectedSalary: finalSalary,
+          workMode: finalWorkMode
+        },
+        include: { skills: true, resumes: true }
+      });
+    }
 
     // Handle Jobvetta external jobs: ensure Company and Job exist in DB
     let isExternal = false;

@@ -464,7 +464,7 @@ export const getApplications = async (req: any, res: Response) => {
         experienceList: extDetails.experienceList || [],
         certifications: extDetails.certifications || [],
         projects: extDetails.projects || [],
-        languages: extDetails.languages || ['English', 'Tamil'],
+        languages: extDetails.languages || [],
         links: extDetails.links || {},
         skills: candSkills,
         hasResume,
@@ -771,11 +771,7 @@ export const getCandidates = async (req: any, res: Response) => {
     for (const u of candUsersWithoutProfile) {
       await prisma.candidateProfile.create({
         data: {
-          userId: u.id,
-          location: 'Chennai, India',
-          workMode: 'Hybrid / Remote',
-          noticePeriod: '15 Days',
-          expectedSalary: '₹8,50,000 - ₹14,00,000 PA'
+          userId: u.id
         }
       }).catch(() => {});
     }
@@ -829,12 +825,12 @@ export const getCandidates = async (req: any, res: Response) => {
         ? `${skillNames[0]} Specialist` 
         : (cp.applications[0]?.job?.title ? `${cp.applications[0].job.title} Applicant` : (cp.workMode ? `${cp.workMode} Professional` : 'Candidate'));
 
-      const realLocation = cp.location || 'Chennai, India';
-      const realWorkMode = cp.workMode || 'Hybrid / Remote';
-      const realNotice = cp.noticePeriod || '15 Days';
-      const realSalary = cp.expectedSalary || '₹8,50,000 - ₹14,00,000 PA';
-      const realSkills = skillNames.length > 0 ? skillNames : ['Full Stack', 'Problem Solving'];
-      const realExp = cp.noticePeriod ? `Notice: ${cp.noticePeriod}` : 'Immediate / 15 Days';
+      const realLocation = cp.location || 'Not Specified';
+      const realWorkMode = cp.workMode || 'Not Specified';
+      const realNotice = cp.noticePeriod || 'Not Specified';
+      const realSalary = cp.expectedSalary || 'Negotiable';
+      const realSkills = skillNames;
+      const realExp = cp.noticePeriod ? `Notice: ${cp.noticePeriod}` : 'Not Specified';
       const realBio = '';
 
       const rawResume = cp.resumes[0];
@@ -878,7 +874,7 @@ export const getCandidates = async (req: any, res: Response) => {
         experienceList: extDetails.experienceList || [],
         certifications: extDetails.certifications || [],
         projects: extDetails.projects || [],
-        languages: extDetails.languages || ['English', 'Tamil'],
+        languages: extDetails.languages || [],
         links: extDetails.links || {},
         profileImage: cp.user.profileImage,
         hasResume,
