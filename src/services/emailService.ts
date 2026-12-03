@@ -21,7 +21,7 @@ const transporter = nodemailer.createTransport({
 });
 
 function getRecruiterPortalUrl(): string {
-  return (process.env.FRONTEND_URL || 'https://jobuffer.com').replace(/\/+$/, '');
+  return (process.env.FRONTEND_URL || 'https://recruiter.jobuffer.com').replace(/\/+$/, '');
 }
 
 function getCandidatePortalUrl(): string {

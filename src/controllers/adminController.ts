@@ -990,7 +990,7 @@ export const testSendEmailTemplate = async (req: Request, res: Response) => {
       user_first_name: 'Sarah',
       user_last_name: 'Jenkins',
       otp_code: '8492',
-      action_url: `${process.env.FRONTEND_URL || 'https://jobuffer.com'}/login`
+      action_url: `${process.env.FRONTEND_URL || 'https://recruiter.jobuffer.com'}/login`
     };
 
     let subject = customSubject;
@@ -1103,7 +1103,7 @@ export const dispatchEmailAnnouncement = async (req: Request, res: Response) => 
           const personalizedBody = body
             .split('{candidate_name}').join(u.name)
             .split('{company_name}').join('JoBuffer')
-            .split('{action_url}').join(`${process.env.FRONTEND_URL || 'https://jobuffer.com'}/login`);
+            .split('{action_url}').join(`${process.env.FRONTEND_URL || 'https://recruiter.jobuffer.com'}/login`);
 
           sendAnnouncementEmail(u.email, u.name, subject, personalizedBody, customReplyTo).catch(() => {});
           emailDispatchedCount++;
