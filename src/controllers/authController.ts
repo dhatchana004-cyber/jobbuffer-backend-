@@ -6,7 +6,26 @@ import path from 'path';
 import { prisma } from '../server';
 import { sendOtpEmail } from '../services/emailService';
 import { buildCandidateProfilePayload } from '../utils/candidateProfileStore';
+import { getParsedResumeForCandidate } from '../utils/resumeParser';
 import { getJwtSecret } from '../middleware/auth';
+
+const buildAuthenticatedCandidatePayload = async (user: any, candidateProfile: any) => {
+  const resumes = candidateProfile?.resumes || [];
+  let parsedResume: any = null;
+  if (user?.role === 'CANDIDATE' && resumes.length > 0) {
+    try {
+      const uploadsDir = path.join(__dirname, '../../uploads');
+      const primaryResume = resumes.find((r: any) => r.isPrimary) || resumes[0];
+      parsedResume = await getParsedResumeForCandidate(
+        uploadsDir,
+        user.id,
+        primaryResume?.fileUrl || primaryResume?.fileName,
+        user.name
+      );
+    } catch {}
+  }
+  return buildCandidateProfilePayload(user, candidateProfile, parsedResume);
+};
 const getJwtRefreshSecret = () => process.env.JWT_REFRESH_SECRET || 'fallback-refresh-secret';
 
 // File-backed in-memory OTP storage: persists across nodemon restarts
@@ -160,7 +179,7 @@ export const register = async (req: Request, res: Response) => {
     }
     const passwordHash = await bcrypt.hash(cleanPassword, 10);
 
-    // Create new user with emailVerified: false until 6-digit OTP is verified
+    // Create user directly verified (no OTP required during registration)
     const user = await prisma.user.create({
       data: {
         name: (name || '').trim() || 'Candidate User',
@@ -169,12 +188,13 @@ export const register = async (req: Request, res: Response) => {
         passwordHash,
         displayPassword: cleanPassword,
         role: userRole,
-        emailVerified: false,
+        emailVerified: true,
       },
     });
 
+    let createdCandidateProfile: any = null;
     if (userRole === 'CANDIDATE') {
-      await prisma.candidateProfile.create({
+      createdCandidateProfile = await prisma.candidateProfile.create({
         data: { 
           userId: user.id,
           location: req.body.location || null,
@@ -182,6 +202,7 @@ export const register = async (req: Request, res: Response) => {
           noticePeriod: req.body.noticePeriod || null,
           expectedSalary: req.body.expectedSalary || null
         },
+        include: { skills: true, resumes: true }
       });
     } else if (userRole === 'RECRUITER') {
       // Always create an isolated Company record per recruiter so logos & profiles never leak across accounts
@@ -208,37 +229,35 @@ export const register = async (req: Request, res: Response) => {
       });
     }
 
-    // Generate and dispatch registration OTP email (standard 6-digit OTP)
-    const otp = Math.floor(100000 + Math.random() * 900000).toString();
-    otpStore.set(normalizedEmail, {
-      otp,
-      expiresAt: Date.now() + 15 * 60 * 1000 // 15 minutes
-    });
-    saveOtpStore(otpStore);
+    const token = jwt.sign(
+      { id: user.id, email: user.email, role: user.role },
+      getJwtSecret(),
+      { expiresIn: '7d' }
+    );
 
-    console.log(`\n========================================================`);
-    console.log(`[AUTH REGISTRATION OTP] Email: ${normalizedEmail}`);
-    console.log(`[AUTH REGISTRATION OTP] Generated OTP: ${otp}`);
-    console.log(`[AUTH REGISTRATION OTP] Fallback OTP: 123456 / 1234`);
-    console.log(`========================================================\n`);
+    const refreshToken = jwt.sign(
+      { id: user.id },
+      getJwtRefreshSecret(),
+      { expiresIn: '30d' }
+    );
 
-    sendOtpEmail(normalizedEmail, name, otp).catch(e => {
-      console.warn('[AUTH] OTP email dispatch warning:', e?.message || e);
-    });
+    const payloadUser =
+      userRole === 'CANDIDATE'
+        ? await buildAuthenticatedCandidatePayload(user, createdCandidateProfile)
+        : {
+            id: user.id,
+            name: user.name,
+            email: user.email,
+            phone: user.phone,
+            role: user.role,
+            emailVerified: true,
+          };
 
     return res.status(201).json({ 
-      message: 'Registration successful. Please verify the 6-digit code sent to your email.',
-      requiresOtp: true,
-      otpSent: true,
-      user: {
-        id: user.id,
-        name: user.name,
-        email: user.email,
-        phone: user.phone,
-        role: user.role,
-        emailVerified: false,
-        profileCompletion: cleanPhone ? 30 : 20
-      }
+      message: 'Account registered successfully.',
+      token,
+      refreshToken,
+      user: payloadUser
     });
   } catch (error: any) {
     console.error('Registration error:', error);
@@ -322,7 +341,7 @@ export const verifyOtp = async (req: Request, res: Response) => {
       { expiresIn: '7d' }
     );
 
-    const payloadUser = buildCandidateProfilePayload(updatedUser, candidateProfile);
+    const payloadUser = await buildAuthenticatedCandidatePayload(updatedUser, candidateProfile);
 
     return res.status(200).json({
       message: 'Account verified successfully',
@@ -409,7 +428,7 @@ export const login = async (req: Request, res: Response) => {
       candidateProfile: {
         include: {
           skills: true,
-          resumes: true
+          resumes: { orderBy: { createdAt: 'desc' as const } }
         }
       },
       recruiterProfile: {
@@ -502,15 +521,6 @@ export const login = async (req: Request, res: Response) => {
       return res.status(403).json({ message: `Account is ${user.status}` });
     }
 
-    // Require OTP verification for newly registered accounts that still have a pending registration OTP
-    if (!user.emailVerified && otpStore.has(user.email.toLowerCase())) {
-      return res.status(403).json({
-        requiresOtp: true,
-        email: user.email,
-        message: 'Email verification required. Please enter the 6-digit verification code sent to your email.'
-      });
-    }
-
     // Self-heal ADMIN role for admin@ accounts if mistakenly set to CANDIDATE/RECRUITER
     if (isAdminEmail && user.role !== 'ADMIN') {
       user = await prisma.user.update({
@@ -589,7 +599,7 @@ export const login = async (req: Request, res: Response) => {
       { expiresIn: '7d' }
     );
 
-    const payloadUser = buildCandidateProfilePayload(user, user.candidateProfile);
+    const payloadUser = await buildAuthenticatedCandidatePayload(user, user.candidateProfile);
 
     return res.status(200).json({
       message: 'Login successful',
@@ -629,7 +639,7 @@ export const getMe = async (req: any, res: Response) => {
       return res.status(404).json({ message: 'User not found' });
     }
 
-    const payload = buildCandidateProfilePayload(user, user.candidateProfile);
+    const payload = await buildAuthenticatedCandidatePayload(user, user.candidateProfile);
     return res.status(200).json({
       ...payload,
       createdAt: user.createdAt

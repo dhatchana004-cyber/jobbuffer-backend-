@@ -321,12 +321,12 @@ export const buildCandidateProfilePayload = (
       ? parsedResume.bio
       : (user?.bio || extDetails.bio || '');
 
-  const effectiveProjects = (hasResume && parsedResume?.projects?.length > 0)
+  const effectiveProjects = (hasResume && parsedResume?.projects?.length > 0 && !extDetails.manuallyEdited)
     ? parsedResume.projects
     : (canUseExtended && extDetails.projects ? extDetails.projects : []);
 
-  const effectiveCertifications = (hasResume && parsedResume?.certifications?.length > 0)
-    ? parsedResume.certifications
+  const effectiveCertifications = (hasResume && parsedResume && !extDetails.manuallyEdited)
+    ? (parsedResume.certifications || [])
     : (canUseExtended && extDetails.certifications ? extDetails.certifications : []);
 
   const effectiveLanguages = (hasResume && parsedResume?.languages?.length > 0)

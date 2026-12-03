@@ -58,7 +58,9 @@ const resolveTargetUser = async (
     if (byTokenId) return byTokenId;
   }
   if (tokenUser?.email) {
-    const byTokenEmail = await prisma.user.findUnique({ where: { email: tokenUser.email } });
+    const byTokenEmail = await prisma.user.findFirst({
+      where: { email: { equals: String(tokenUser.email).trim(), mode: 'insensitive' } }
+    });
     if (byTokenEmail) return byTokenEmail;
   }
   if (rawUserId && String(rawUserId).trim()) {
@@ -66,7 +68,9 @@ const resolveTargetUser = async (
     if (byId) return byId;
   }
   if (rawEmail && String(rawEmail).trim()) {
-    const byEmail = await prisma.user.findUnique({ where: { email: String(rawEmail).toLowerCase().trim() } });
+    const byEmail = await prisma.user.findFirst({
+      where: { email: { equals: String(rawEmail).trim(), mode: 'insensitive' } }
+    });
     if (byEmail) return byEmail;
   }
   return null;

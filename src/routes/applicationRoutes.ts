@@ -26,7 +26,9 @@ router.get('/my', async (req, res) => {
       if (cp) candidateProfileId = cp.id;
     }
     if (!candidateProfileId && targetEmail) {
-      const u = await prisma.user.findUnique({ where: { email: targetEmail } });
+      const u = await prisma.user.findFirst({
+        where: { email: { equals: targetEmail, mode: 'insensitive' } }
+      });
       if (u) {
         const cp = await prisma.candidateProfile.findUnique({ where: { userId: u.id } });
         if (cp) candidateProfileId = cp.id;
@@ -210,7 +212,9 @@ router.get('/', async (req, res) => {
       if (cp) candidateProfileId = cp.id;
     }
     if (!candidateProfileId && targetEmail) {
-      const u = await prisma.user.findUnique({ where: { email: targetEmail } });
+      const u = await prisma.user.findFirst({
+        where: { email: { equals: targetEmail, mode: 'insensitive' } }
+      });
       if (u) {
         const cp = await prisma.candidateProfile.findUnique({ where: { userId: u.id } });
         if (cp) candidateProfileId = cp.id;

@@ -428,7 +428,7 @@ export function parseResumeText(rawText: string, defaultName: string = ''): Pars
       .filter(Boolean);
     const joined = summaryLines.join(' ').replace(/\s+/g, ' ').trim();
     if (joined.length > 15) {
-      bio = joined.slice(0, 420);
+      bio = joined.length > 800 ? joined.slice(0, 800).replace(/\s+\S*$/, '') : joined;
     }
   }
 
@@ -650,9 +650,10 @@ export function parseResumeText(rawText: string, defaultName: string = ''): Pars
 
     const flushProj = () => {
       if (currProj && currProj.title) {
+        const joinedDesc = currProj.descLines.join(' ').replace(/\s+/g, ' ').trim();
         projects.push({
           title: currProj.title,
-          description: currProj.descLines.join(' ').slice(0, 320),
+          description: joinedDesc.length > 600 ? joinedDesc.slice(0, 600).replace(/\s+\S*$/, '') : joinedDesc,
           tech: currProj.tech || undefined
         });
       }
