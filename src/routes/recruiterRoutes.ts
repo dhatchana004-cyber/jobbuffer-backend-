@@ -2,7 +2,9 @@ import { Router } from 'express';
 import { getRecruiterDashboardStats } from '../controllers/dashboardController';
 import { 
   getJobs, 
+  getJobById,
   createJob, 
+  updateJob,
   updateJobStatus, 
   deleteJob, 
   getApplications, 
@@ -53,7 +55,9 @@ router.get('/subscription/payments', authenticate, authorize('RECRUITER'), getRe
 router.post('/subscription/activate', authenticate, authorize('RECRUITER'), activateRecruiterSubscription);
 router.post('/subscription/view-candidate', authenticate, authorize('RECRUITER'), trackCandidateProfileView);
 router.get('/jobs', authenticate, authorize('RECRUITER'), getJobs);
+router.get('/jobs/:id', authenticate, authorize('RECRUITER'), getJobById);
 router.post('/jobs', authenticate, authorize('RECRUITER'), createJob);
+router.put('/jobs/:id', authenticate, authorize('RECRUITER'), updateJob);
 router.patch('/jobs/:id/status', authenticate, authorize('RECRUITER'), updateJobStatus);
 router.delete('/jobs/:id', authenticate, authorize('RECRUITER'), deleteJob);
 router.get('/applications', authenticate, authorize('RECRUITER'), getApplications);

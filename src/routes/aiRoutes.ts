@@ -1,8 +1,44 @@
 import { Router, Request, Response } from 'express';
 import { PrismaClient } from '@prisma/client';
+import jwt from 'jsonwebtoken';
+import { getJwtSecret } from '../middleware/auth';
+import { isCandidatePro } from '../utils/candidateProfileStore';
 
 const prisma = new PrismaClient();
 const router = Router();
+
+const hasPaidProAccess = async (req: Request): Promise<boolean> => {
+  try {
+    let tokenUserId: string | undefined;
+    let tokenEmail: string | undefined;
+    const authHeader = req.headers.authorization;
+    if (authHeader && authHeader.startsWith('Bearer ')) {
+      try {
+        const decoded = jwt.verify(authHeader.split(' ')[1], getJwtSecret()) as any;
+        tokenUserId = decoded?.id || decoded?.userId;
+        tokenEmail = decoded?.email;
+      } catch {}
+    }
+
+    const reqUserId = req.body?.userId ? String(req.body.userId) : tokenUserId;
+    const reqEmail = req.body?.email ? String(req.body.email).toLowerCase().trim() : tokenEmail;
+
+    if (isCandidatePro(reqUserId) || isCandidatePro(reqEmail)) {
+      return true;
+    }
+
+    if (reqUserId || reqEmail) {
+      const user = await prisma.user.findFirst({
+        where: reqUserId ? { id: String(reqUserId) } : { email: String(reqEmail).toLowerCase() },
+        select: { id: true, email: true }
+      });
+      if (user && (isCandidatePro(user.id) || isCandidatePro(user.email))) {
+        return true;
+      }
+    }
+  } catch (e) {}
+  return false;
+};
 
 // Defined Target Career Levels and Curated Roadmaps
 interface RoleCurriculum {
@@ -190,6 +226,13 @@ const CAREER_CURRICULUM: Record<string, RoleCurriculum> = {
 // 1. POST /api/v1/ai/chat & /api/ai/chat
 router.post('/chat', async (req: Request, res: Response) => {
   try {
+    if (!(await hasPaidProAccess(req))) {
+      return res.status(402).json({
+        success: false,
+        requiresPro: true,
+        message: 'JoBuffer Pro payment required to access AI Copilot Chat.'
+      });
+    }
     const { message, userId, email } = req.body;
     const query = String(message || '').trim();
     const qLower = query.toLowerCase();
@@ -383,6 +426,13 @@ router.post('/chat', async (req: Request, res: Response) => {
 // 2. POST /api/v1/ai/skill-gap & /api/ai/skill-gap
 router.post('/skill-gap', async (req: Request, res: Response) => {
   try {
+    if (!(await hasPaidProAccess(req))) {
+      return res.status(402).json({
+        success: false,
+        requiresPro: true,
+        message: 'JoBuffer Pro payment required to access AI Skill Gap Analysis.'
+      });
+    }
     const { candidateSkills, targetRole } = req.body;
     const role = targetRole || 'Senior Software Engineer';
     const curriculum = CAREER_CURRICULUM[role] || CAREER_CURRICULUM['Senior Software Engineer'];
@@ -430,6 +480,13 @@ router.post('/skill-gap', async (req: Request, res: Response) => {
 // 3. POST /api/v1/ai/score-resume & /api/ai/score-resume
 router.post('/score-resume', async (req: Request, res: Response) => {
   try {
+    if (!(await hasPaidProAccess(req))) {
+      return res.status(402).json({
+        success: false,
+        requiresPro: true,
+        message: 'JoBuffer Pro payment required to access AI Resume Scoring.'
+      });
+    }
     const { resumeText, targetRole, skills } = req.body;
     const text = String(resumeText || '');
     const userSkills = Array.isArray(skills) ? skills : [];

@@ -1,7 +1,8 @@
 import { Request, Response, NextFunction } from 'express';
 import jwt from 'jsonwebtoken';
+import { prisma } from '../server';
 
-const getJwtSecret = () => process.env.JWT_SECRET || 'fallback-secret-key-change-in-production';
+export const getJwtSecret = () => process.env.JWT_SECRET || 'fallback-secret-key-change-in-production';
 
 export interface AuthRequest extends Request {
   user?: {
@@ -11,7 +12,30 @@ export interface AuthRequest extends Request {
   };
 }
 
-export const authenticate = (req: AuthRequest, res: Response, next: NextFunction) => {
+/**
+ * Verifies an optional Authorization Bearer token using the canonical JWT secret.
+ * Returns null when missing, malformed, or expired instead of throwing.
+ */
+export const decodeOptionalAuthUser = (
+  authHeader?: string
+): { id?: string; email?: string; role?: string } | null => {
+  if (!authHeader || !authHeader.startsWith('Bearer ')) return null;
+  try {
+    const token = authHeader.split(' ')[1];
+    const decoded = jwt.verify(token, getJwtSecret()) as any;
+    const id = decoded?.id || decoded?.userId;
+    if (!id && !decoded?.email) return null;
+    return {
+      id: id ? String(id) : undefined,
+      email: decoded?.email ? String(decoded.email).toLowerCase().trim() : undefined,
+      role: decoded?.role ? String(decoded.role) : undefined,
+    };
+  } catch {
+    return null;
+  }
+};
+
+export const authenticate = async (req: AuthRequest, res: Response, next: NextFunction) => {
   try {
     const authHeader = req.headers.authorization;
     if (!authHeader || !authHeader.startsWith('Bearer ')) {
@@ -20,11 +44,27 @@ export const authenticate = (req: AuthRequest, res: Response, next: NextFunction
 
     const token = authHeader.split(' ')[1];
     const decoded = jwt.verify(token, getJwtSecret()) as any;
+    if (!decoded?.id) {
+      return res.status(401).json({ message: 'Invalid or expired token.' });
+    }
+
+    const dbUser = await prisma.user.findUnique({
+      where: { id: String(decoded.id) },
+      select: { id: true, role: true, email: true, status: true },
+    });
+
+    if (!dbUser) {
+      return res.status(401).json({ message: 'Account not found or has been deleted.' });
+    }
+
+    if (dbUser.status !== 'ACTIVE') {
+      return res.status(403).json({ message: `Account is ${dbUser.status}` });
+    }
 
     req.user = {
-      id: decoded.id,
-      role: decoded.role,
-      email: decoded.email,
+      id: dbUser.id,
+      role: dbUser.role,
+      email: dbUser.email,
     };
 
     next();

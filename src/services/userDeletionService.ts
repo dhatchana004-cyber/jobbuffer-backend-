@@ -1,8 +1,20 @@
 import fs from 'fs';
 import path from 'path';
 import { prisma } from '../server';
+import { deleteCandidateStoreRecords } from '../utils/candidateProfileStore';
+import { clearOtpForEmail } from '../controllers/authController';
 
-const DELETED_USERS_FILE = path.join(__dirname, '../../.deleted-users-cache.json');
+const BACKEND_ROOT = path.join(__dirname, '../..');
+const UPLOADS_DIR = path.join(BACKEND_ROOT, 'uploads');
+const DELETED_USERS_FILE = path.join(BACKEND_ROOT, '.deleted-users-cache.json');
+const JOB_ALERTS_FILE = path.join(BACKEND_ROOT, '.job-alerts.json');
+const DISMISSED_CANDIDATES_FILE = path.join(BACKEND_ROOT, '.dismissed-candidates.json');
+const JOBVETTA_CLICKS_FILE = path.join(BACKEND_ROOT, '.jobvetta-clicks.json');
+const PAYMENT_HISTORY_FILE = path.join(BACKEND_ROOT, '.payment-history.json');
+const PAYMENT_ORDERS_FILE = path.join(BACKEND_ROOT, '.payment-orders.json');
+const SUBSCRIPTION_PAYMENTS_FILE = path.join(BACKEND_ROOT, '.subscription-payments.json');
+const EMAIL_TEMPLATES_FILE = path.join(BACKEND_ROOT, '.email-templates.json');
+const EMAIL_LOGS_FILE = path.join(BACKEND_ROOT, '.email-logs.json');
 
 export interface DeletedUserInfo {
   role: 'CANDIDATE' | 'RECRUITER' | 'ADMIN';
@@ -60,9 +72,58 @@ export const removeDeletedUserInfo = (email: string) => {
   }
 };
 
+const filterJsonArrayFile = (filePath: string, predicate: (item: any) => boolean) => {
+  try {
+    if (!fs.existsSync(filePath)) return;
+    const raw = JSON.parse(fs.readFileSync(filePath, 'utf-8'));
+    if (!Array.isArray(raw)) return;
+    const next = raw.filter(predicate);
+    if (next.length !== raw.length) {
+      fs.writeFileSync(filePath, JSON.stringify(next, null, 2), 'utf-8');
+    }
+  } catch (err) {
+    console.warn(`[USER_DELETION] Non-fatal JSON array cleanup error (${path.basename(filePath)}):`, err);
+  }
+};
+
+const extractLocalUploadFileName = (fileUrl?: string | null): string | null => {
+  if (!fileUrl) return null;
+  const str = String(fileUrl).trim();
+  if (!str) return null;
+  if (str.startsWith('/api/resumes/') || str.startsWith('/uploads/') || str.startsWith('/api/uploads/')) {
+    const rawName = decodeURIComponent(str.split('/').pop() || '');
+    const cleanName = path.basename(rawName);
+    return cleanName || null;
+  }
+  return null;
+};
+
+const deleteLocalUploadFilesSafely = async (fileUrls: Array<string | null | undefined>) => {
+  const candidateNames = Array.from(
+    new Set(fileUrls.map(extractLocalUploadFileName).filter((name): name is string => Boolean(name)))
+  );
+  for (const filename of candidateNames) {
+    try {
+      const fullPath = path.join(UPLOADS_DIR, filename);
+      if (!fs.existsSync(fullPath) || !fs.statSync(fullPath).isFile()) continue;
+
+      // Ensure no other remaining DB record points to the same file on disk
+      const [otherResume, otherUser, otherCompany] = await Promise.all([
+        prisma.resume.count({ where: { fileUrl: { contains: filename } } }),
+        prisma.user.count({ where: { profileImage: { contains: filename } } }),
+        prisma.company.count({ where: { logo: { contains: filename } } })
+      ]);
+
+      if (otherResume === 0 && otherUser === 0 && otherCompany === 0) {
+        fs.unlinkSync(fullPath);
+      }
+    } catch {}
+  }
+};
+
 /**
  * Permanently deletes any user (Candidate, Recruiter, or Admin) and completely wipes out
- * all their associated data across all tables with full foreign-key safety.
+ * all their associated database records, JSON caches, and uploaded files.
  */
 export async function permanentlyDeleteUser(targetId: string): Promise<{ success: boolean; message: string; deletedUser?: any }> {
   const cleanId = String(targetId).trim();
@@ -70,22 +131,25 @@ export async function permanentlyDeleteUser(targetId: string): Promise<{ success
     return { success: false, message: 'Invalid user or profile ID' };
   }
 
+  const userInclude = {
+    candidateProfile: {
+      include: {
+        resumes: true,
+        applications: true
+      }
+    },
+    recruiterProfile: {
+      include: {
+        company: true,
+        jobs: true
+      }
+    }
+  };
+
   // 1. Resolve user by ID, candidateProfile ID, or recruiterProfile ID
   let user = await prisma.user.findUnique({
     where: { id: cleanId },
-    include: {
-      candidateProfile: {
-        include: {
-          resumes: true,
-          applications: true
-        }
-      },
-      recruiterProfile: {
-        include: {
-          jobs: true
-        }
-      }
-    }
+    include: userInclude
   });
 
   if (!user) {
@@ -93,19 +157,7 @@ export async function permanentlyDeleteUser(targetId: string): Promise<{ success
       where: { id: cleanId },
       include: {
         user: {
-          include: {
-            candidateProfile: {
-              include: {
-                resumes: true,
-                applications: true
-              }
-            },
-            recruiterProfile: {
-              include: {
-                jobs: true
-              }
-            }
-          }
+          include: userInclude
         }
       }
     });
@@ -117,19 +169,7 @@ export async function permanentlyDeleteUser(targetId: string): Promise<{ success
       where: { id: cleanId },
       include: {
         user: {
-          include: {
-            candidateProfile: {
-              include: {
-                resumes: true,
-                applications: true
-              }
-            },
-            recruiterProfile: {
-              include: {
-                jobs: true
-              }
-            }
-          }
+          include: userInclude
         }
       }
     });
@@ -144,20 +184,25 @@ export async function permanentlyDeleteUser(targetId: string): Promise<{ success
   const userRole = user.role;
   const userEmail = (user.email || '').toLowerCase().trim();
   const userName = user.name;
+  const candidateProfileId = user.candidateProfile?.id || null;
+  const recruiterProfileId = user.recruiterProfile?.id || null;
+  const recruiterCompanyId = user.recruiterProfile?.companyId || null;
+  let companyDeleted = false;
 
-  // Track the deleted user's role so next time they log in or sign up,
-  // we know exactly what profile to spin up as a fresh person!
-  rememberDeletedUser(userEmail, userRole, userName);
+  const filesToCleanup: Array<string | null | undefined> = [user.profileImage];
+  if (user.candidateProfile?.resumes) {
+    filesToCleanup.push(...user.candidateProfile.resumes.map((r) => r.fileUrl));
+  }
 
   console.log(`[USER_DELETION] Starting full cascade deletion for ${userRole} ${userEmail} (${userId})`);
 
   // ==========================================
   // A. IF USER IS A CANDIDATE OR HAS CANDIDATE PROFILE:
   // ==========================================
-  if (user.candidateProfile) {
-    const candidateProfileId = user.candidateProfile.id;
+  if (candidateProfileId) {
+    const resumeIds = (user.candidateProfile?.resumes || []).map((r) => r.id);
 
-    // A1. Delete ApplicationStatusHistory for applications submitted by this candidate
+    // A1. Delete ApplicationStatusHistory for applications submitted by this candidate or changed by this user
     await prisma.applicationStatusHistory.deleteMany({
       where: {
         OR: [
@@ -167,9 +212,14 @@ export async function permanentlyDeleteUser(targetId: string): Promise<{ success
       }
     });
 
-    // A2. Delete Applications submitted by candidate
+    // A2. Delete Applications submitted by candidate (or referencing candidate's resumes)
     await prisma.application.deleteMany({
-      where: { candidateId: candidateProfileId }
+      where: {
+        OR: [
+          { candidateId: candidateProfileId },
+          ...(resumeIds.length > 0 ? [{ resumeId: { in: resumeIds } }] : [])
+        ]
+      }
     });
 
     // A3. Delete Interviews for candidate
@@ -193,9 +243,7 @@ export async function permanentlyDeleteUser(targetId: string): Promise<{ success
         where: { id: candidateProfileId },
         data: { skills: { set: [] } }
       });
-    } catch (err) {
-      // Ignore if already empty
-    }
+    } catch {}
 
     // A7. Delete CandidateProfile record
     await prisma.candidateProfile.delete({
@@ -207,11 +255,7 @@ export async function permanentlyDeleteUser(targetId: string): Promise<{ success
   // ==========================================
   // B. IF USER IS A RECRUITER OR HAS RECRUITER PROFILE:
   // ==========================================
-  if (user.recruiterProfile) {
-    const recruiterProfileId = user.recruiterProfile.id;
-    const companyId = user.recruiterProfile.companyId;
-
-    // Fetch all jobs created by this recruiter
+  if (recruiterProfileId) {
     const recruiterJobs = await prisma.job.findMany({
       where: { recruiterId: recruiterProfileId },
       select: { id: true }
@@ -262,30 +306,37 @@ export async function permanentlyDeleteUser(targetId: string): Promise<{ success
     });
     console.log(`[USER_DELETION] Deleted RecruiterProfile ${recruiterProfileId}`);
 
-    // B9. If company has no remaining recruiters and no jobs, safely clean it up
-    if (companyId) {
-      const remainingRecruiters = await prisma.recruiterProfile.count({ where: { companyId } });
-      const remainingJobs = await prisma.job.count({ where: { companyId } });
+    // B9. If company has no remaining recruiters and no jobs, clean it up completely
+    if (recruiterCompanyId) {
+      const remainingRecruiters = await prisma.recruiterProfile.count({ where: { companyId: recruiterCompanyId } });
+      const remainingJobs = await prisma.job.count({ where: { companyId: recruiterCompanyId } });
       if (remainingRecruiters === 0 && remainingJobs === 0) {
         try {
-          await prisma.company.delete({ where: { id: companyId } });
-          console.log(`[USER_DELETION] Cleaned up empty company ${companyId}`);
-        } catch (err) {
-          // Ignore if referenced elsewhere
-        }
+          if (user.recruiterProfile?.company?.logo) {
+            filesToCleanup.push(user.recruiterProfile.company.logo);
+          }
+          await prisma.company.delete({ where: { id: recruiterCompanyId } });
+          companyDeleted = true;
+          console.log(`[USER_DELETION] Cleaned up empty company ${recruiterCompanyId}`);
+        } catch {}
       }
     }
   }
 
   // ==========================================
-  // C. COMMON USER-LEVEL CLEANUP:
+  // C. COMMON USER-LEVEL DB CLEANUP:
   // ==========================================
-  // C1. Delete Notifications
+  // C1. Delete any remaining status history authored by user
+  await prisma.applicationStatusHistory.deleteMany({
+    where: { changedById: userId }
+  }).catch(() => {});
+
+  // C2. Delete Notifications
   await prisma.notification.deleteMany({
     where: { userId }
   });
 
-  // C2. Delete Messages & Conversations
+  // C3. Delete Messages & Conversations
   try {
     const userConversations = await prisma.conversation.findMany({
       where: { participants: { some: { id: userId } } },
@@ -300,7 +351,7 @@ export async function permanentlyDeleteUser(targetId: string): Promise<{ success
     console.error('[USER_DELETION] Non-fatal error cleaning messages:', err);
   }
 
-  // C3. Delete AdminAuditLog
+  // C4. Delete AdminAuditLog
   try {
     await prisma.adminAuditLog.deleteMany({
       where: {
@@ -314,12 +365,112 @@ export async function permanentlyDeleteUser(targetId: string): Promise<{ success
     console.error('[USER_DELETION] Non-fatal error cleaning audit logs:', err);
   }
 
-  // C4. Delete the User record itself!
+  // C5. Delete the User account record itself!
   await prisma.user.delete({
     where: { id: userId }
   });
 
-  console.log(`[USER_DELETION] Successfully purged User ${userEmail} (${userId})`);
+  // ==========================================
+  // D. FILE-BACKED STORES & UPLOADED FILES CLEANUP:
+  // ==========================================
+  // Clear extended candidate profile, Pro status, and pending OTPs
+  deleteCandidateStoreRecords([userId, candidateProfileId, userEmail]);
+  clearOtpForEmail(userEmail);
+  removeDeletedUserInfo(userEmail);
+
+  // Clear job alerts created by deleted user
+  filterJsonArrayFile(JOB_ALERTS_FILE, (item) => {
+    const itemUserId = String(item?.userId || '').trim();
+    const itemEmail = String(item?.email || '').toLowerCase().trim();
+    return itemUserId !== userId && (!userEmail || itemEmail !== userEmail);
+  });
+
+  // Clear JobVetta redirect clicks for deleted user
+  filterJsonArrayFile(JOBVETTA_CLICKS_FILE, (item) => String(item?.candidateUserId || '').trim() !== userId);
+
+  // Clear candidate payment history/orders & recruiter subscription payments
+  filterJsonArrayFile(PAYMENT_HISTORY_FILE, (item) => {
+    const itemUserId = String(item?.userId || '').trim();
+    const itemEmail = String(item?.email || '').toLowerCase().trim();
+    return itemUserId !== userId && (!userEmail || itemEmail !== userEmail);
+  });
+  filterJsonArrayFile(PAYMENT_ORDERS_FILE, (item) => {
+    const itemUserId = String(item?.userId || '').trim();
+    const itemEmail = String(item?.email || '').toLowerCase().trim();
+    return itemUserId !== userId && (!userEmail || itemEmail !== userEmail);
+  });
+  filterJsonArrayFile(SUBSCRIPTION_PAYMENTS_FILE, (item) => {
+    const itemRecId = String(item?.recruiterId || '').trim();
+    const itemRecEmail = String(item?.recruiterEmail || '').toLowerCase().trim();
+    return (
+      (!recruiterProfileId || itemRecId !== recruiterProfileId) &&
+      (!userEmail || itemRecEmail !== userEmail)
+    );
+  });
+
+  // Clear dismissed candidates file references
+  try {
+    if (fs.existsSync(DISMISSED_CANDIDATES_FILE)) {
+      const dismissed = JSON.parse(fs.readFileSync(DISMISSED_CANDIDATES_FILE, 'utf-8')) as Record<string, string[]>;
+      let changed = false;
+      if (recruiterProfileId && recruiterProfileId in dismissed) {
+        delete dismissed[recruiterProfileId];
+        changed = true;
+      }
+      const removeIds = [userId, candidateProfileId].filter((v): v is string => Boolean(v));
+      if (removeIds.length > 0) {
+        for (const [k, list] of Object.entries(dismissed)) {
+          if (Array.isArray(list)) {
+            const filtered = list.filter((entry) => !removeIds.includes(String(entry)));
+            if (filtered.length !== list.length) {
+              dismissed[k] = filtered;
+              changed = true;
+            }
+          }
+        }
+      }
+      if (changed) {
+        fs.writeFileSync(DISMISSED_CANDIDATES_FILE, JSON.stringify(dismissed, null, 2), 'utf-8');
+      }
+    }
+  } catch {}
+
+  // Clear email logs & company-specific email templates
+  const deletedCompanyKeys = [
+    recruiterProfileId,
+    companyDeleted ? recruiterCompanyId : null
+  ].filter((v): v is string => Boolean(v));
+
+  filterJsonArrayFile(EMAIL_LOGS_FILE, (item) => {
+    const itemEmail = String(item?.recipientEmail || '').toLowerCase().trim();
+    const itemComp = String(item?.companyId || '').trim();
+    return (!userEmail || itemEmail !== userEmail) && (!itemComp || !deletedCompanyKeys.includes(itemComp));
+  });
+
+  if (deletedCompanyKeys.length > 0) {
+    try {
+      if (fs.existsSync(EMAIL_TEMPLATES_FILE)) {
+        const templates = JSON.parse(fs.readFileSync(EMAIL_TEMPLATES_FILE, 'utf-8')) as Record<string, any>;
+        let changed = false;
+        for (const [k, tpl] of Object.entries(templates)) {
+          const tplCompanyId = String(tpl?.companyId || '').trim();
+          const keyMatchesCompany = deletedCompanyKeys.some((cid) => k.startsWith(`${cid}::`) || tplCompanyId === cid);
+          if (keyMatchesCompany) {
+            delete templates[k];
+            changed = true;
+          }
+        }
+        if (changed) {
+          fs.writeFileSync(EMAIL_TEMPLATES_FILE, JSON.stringify(templates, null, 2), 'utf-8');
+        }
+      }
+    } catch {}
+  }
+
+  // Delete uploaded files on disk (resumes / avatars / deleted company logo)
+  await deleteLocalUploadFilesSafely(filesToCleanup);
+
+  console.log(`[USER_DELETION] Successfully purged User ${userEmail} (${userId}) and all associated data`);
 
   return {
     success: true,

@@ -10,8 +10,13 @@ import {
   resetPassword
 } from '../controllers/authController';
 import { authenticate } from '../middleware/auth';
+import { getPlatformBranding } from '../services/subscriptionConfigService';
 
 const router = Router();
+
+router.get('/branding', (_req, res) => {
+  return res.status(200).json(getPlatformBranding());
+});
 
 router.post('/register', register);
 router.post('/login', login);

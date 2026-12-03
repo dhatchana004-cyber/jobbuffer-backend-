@@ -1,12 +1,13 @@
 import { Router } from 'express';
 import { prisma } from '../server';
 import multer from 'multer';
-import jwt from 'jsonwebtoken';
 import path from 'path';
 import fs from 'fs';
-import { jobvettaService, getCompanyLogo } from '../services/jobvettaService';
-import { isCandidatePro } from '../utils/candidateProfileStore';
+import { jobvettaService, getCompanyLogo, getVerifiedCareerUrl } from '../services/jobvettaService';
+import { getCandidateExtendedDetails, isCandidatePro } from '../utils/candidateProfileStore';
 import { extractTextFromResumeBuffer, parseResumeText } from '../utils/resumeParser';
+import { dispatchApplicationConfirmation } from '../utils/applicationNotifications';
+import { decodeOptionalAuthUser } from '../middleware/auth';
 
 const router = Router();
 
@@ -15,20 +16,9 @@ router.get('/my', async (req, res) => {
   try {
     const { userId, email } = req.query;
 
-    // Resolve user from Authorization header if present
-    const authHeader = req.headers.authorization;
-    let authUserId: string | null = null;
-    let authEmail: string | null = null;
-    if (authHeader && authHeader.startsWith('Bearer ')) {
-      try {
-        const decoded: any = jwt.verify(authHeader.split(' ')[1], process.env.JWT_SECRET || 'secret');
-        authUserId = decoded?.userId || decoded?.id || null;
-        authEmail = decoded?.email || null;
-      } catch {}
-    }
-
-    const targetUserId = userId ? String(userId) : authUserId;
-    const targetEmail = email ? String(email).toLowerCase().trim() : (authEmail ? authEmail.toLowerCase().trim() : null);
+    const tokenUser = decodeOptionalAuthUser(req.headers.authorization);
+    const targetUserId = userId ? String(userId) : (tokenUser?.id || null);
+    const targetEmail = email ? String(email).toLowerCase().trim() : (tokenUser?.email || null);
 
     let candidateProfileId: string | null = null;
     if (targetUserId) {
@@ -53,17 +43,27 @@ router.get('/my', async (req, res) => {
       include: {
         job: {
           include: {
-            company: { select: { id: true, name: true, logo: true, headquarters: true } }
+            company: { select: { id: true, name: true, logo: true, headquarters: true, website: true } }
           }
         },
-        resume: { select: { id: true, fileName: true, fileUrl: true } }
+        resume: { select: { id: true, fileName: true, fileUrl: true } },
+        candidate: {
+          include: {
+            resumes: { orderBy: [{ isPrimary: 'desc' }, { createdAt: 'desc' }], take: 1 }
+          }
+        }
       },
       orderBy: { createdAt: 'desc' }
     });
 
     const formatted = applications.map(app => {
-      const resumeUrl = app.resume?.fileUrl || null;
-      const resumeFileName = app.resume?.fileName || null;
+      const resolvedResume = app.resume || (app as any).candidate?.resumes?.[0] || null;
+      const resumeUrl = resolvedResume?.fileUrl || null;
+      const resumeFileName = resolvedResume?.fileName || null;
+      const isExternal = Boolean(app.job?.id?.startsWith('jobvetta_') || app.job?.id?.startsWith('jv_'));
+      const externalUrl = isExternal
+        ? getVerifiedCareerUrl(app.job?.company?.name, app.job?.company?.website || undefined)
+        : (app.job?.company?.website || null);
       return {
         id: app.id,
         jobId: app.jobId,
@@ -76,6 +76,8 @@ router.get('/my', async (req, res) => {
         appliedAt: app.createdAt,
         updatedAt: app.updatedAt,
         type: app.job?.jobType || 'Full-time',
+        isExternal,
+        externalUrl,
         resumeUrl,
         resumeFileName
       };
@@ -95,22 +97,17 @@ router.get('/check', async (req, res) => {
     }
 
     const cleanJobId = String(jobId).trim();
+    const tokenUser = decodeOptionalAuthUser(req.headers.authorization);
     let user: any = null;
-    const authHeader = req.headers.authorization;
-    if (authHeader && authHeader.startsWith('Bearer ')) {
-      try {
-        const decoded: any = jwt.verify(authHeader.split(' ')[1], process.env.JWT_SECRET || 'secret');
-        if (decoded?.userId || decoded?.id) {
-          user = await prisma.user.findUnique({ where: { id: decoded.userId || decoded.id } });
-        }
-      } catch {}
+    if (tokenUser?.id) {
+      user = await prisma.user.findUnique({ where: { id: tokenUser.id } });
     }
-
     if (!user && userId) {
       user = await prisma.user.findUnique({ where: { id: String(userId) } });
     }
-    if (!user && email) {
-      user = await prisma.user.findUnique({ where: { email: String(email).toLowerCase().trim() } });
+    if (!user && (email || tokenUser?.email)) {
+      const targetEmail = String(email || tokenUser?.email).toLowerCase().trim();
+      user = await prisma.user.findUnique({ where: { email: targetEmail } });
     }
 
     if (!user) {
@@ -170,7 +167,7 @@ router.get('/summary', async (req, res) => {
     const shortlisted = await prisma.application.count({ 
       where: { 
         ...candidateFilter, 
-        status: { in: ['SHORTLISTED', 'SCREENING'] } 
+        status: 'SHORTLISTED'
       } 
     });
     const interview = await prisma.application.count({ 
@@ -203,35 +200,29 @@ router.get('/', async (req, res) => {
   try {
     const { userId, email } = req.query;
 
-    const authHeader = req.headers.authorization;
-    let authUserId: string | null = null;
-    let authEmail: string | null = null;
-    if (authHeader && authHeader.startsWith('Bearer ')) {
-      try {
-        const decoded: any = jwt.verify(authHeader.split(' ')[1], process.env.JWT_SECRET || 'secret');
-        authUserId = decoded?.userId || decoded?.id || null;
-        authEmail = decoded?.email || null;
-      } catch {}
-    }
+    const tokenUser = decodeOptionalAuthUser(req.headers.authorization);
+    const targetUserId = userId ? String(userId) : (tokenUser?.id || null);
+    const targetEmail = email ? String(email).toLowerCase().trim() : (tokenUser?.email || null);
 
-    const targetUserId = userId ? String(userId) : authUserId;
-    const targetEmail = email ? String(email).toLowerCase().trim() : (authEmail ? authEmail.toLowerCase().trim() : null);
-
-    let whereClause: any = {};
+    let candidateProfileId: string | null = null;
     if (targetUserId) {
       const cp = await prisma.candidateProfile.findUnique({ where: { userId: targetUserId } });
-      if (cp) whereClause = { candidateId: cp.id };
+      if (cp) candidateProfileId = cp.id;
     }
-    if (Object.keys(whereClause).length === 0 && targetEmail) {
+    if (!candidateProfileId && targetEmail) {
       const u = await prisma.user.findUnique({ where: { email: targetEmail } });
       if (u) {
         const cp = await prisma.candidateProfile.findUnique({ where: { userId: u.id } });
-        if (cp) whereClause = { candidateId: cp.id };
+        if (cp) candidateProfileId = cp.id;
       }
     }
 
+    if (!candidateProfileId) {
+      return res.status(200).json([]);
+    }
+
     const applications = await prisma.application.findMany({
-      where: whereClause,
+      where: { candidateId: candidateProfileId },
       include: {
         job: {
           include: {
@@ -279,40 +270,49 @@ router.get('/', async (req, res) => {
 router.get('/:id', async (req, res) => {
   try {
     const { id } = req.params;
-    let application = await prisma.application.findUnique({
-      where: { id },
-      include: {
-        job: {
-          include: {
-            company: true
-          }
-        },
-        candidate: {
-          include: {
-            user: { select: { name: true, email: true, phone: true } }
-          }
+    const { userId, email } = req.query;
+
+    const tokenUser = decodeOptionalAuthUser(req.headers.authorization);
+    const authUserId: string | null = userId ? String(userId) : (tokenUser?.id || null);
+    const targetEmail: string | null = email ? String(email).toLowerCase().trim() : (tokenUser?.email || null);
+
+    const detailInclude = {
+      job: {
+        include: {
+          company: true,
+          skills: { include: { skill: true } }
+        }
+      },
+      resume: { select: { id: true, fileName: true, fileUrl: true } },
+      candidate: {
+        include: {
+          user: { select: { id: true, name: true, email: true, phone: true } },
+          skills: true,
+          resumes: { orderBy: [{ isPrimary: 'desc' as const }, { createdAt: 'desc' as const }], take: 1 }
         }
       }
+    };
+
+    let application: any = await prisma.application.findUnique({
+      where: { id },
+      include: detailInclude
     }).catch(() => null);
 
-    // If not found by primary application ID, check if id corresponds to a jobId
+    // If not found by primary application ID, check if id corresponds to a jobId for the requesting candidate
     if (!application && id) {
-      application = await prisma.application.findFirst({
-        where: { jobId: id },
-        include: {
-          job: {
-            include: {
-              company: true
-            }
-          },
-          candidate: {
-            include: {
-              user: { select: { name: true, email: true, phone: true } }
-            }
-          }
-        },
-        orderBy: { createdAt: 'desc' }
-      }).catch(() => null);
+      if (authUserId) {
+        application = await prisma.application.findFirst({
+          where: { jobId: id, candidate: { userId: authUserId } },
+          include: detailInclude,
+          orderBy: { createdAt: 'desc' }
+        }).catch(() => null);
+      } else if (targetEmail) {
+        application = await prisma.application.findFirst({
+          where: { jobId: id, candidate: { user: { email: targetEmail } } },
+          include: detailInclude,
+          orderBy: { createdAt: 'desc' }
+        }).catch(() => null);
+      }
     }
 
     if (!application) {
@@ -327,7 +327,7 @@ router.get('/:id', async (req, res) => {
     if (currentStatus === 'HIRED') currentIdx = 4;
     if (currentIdx === -1) currentIdx = 0;
 
-    const timeline = [
+    const timeline: any[] = [
       {
         stage: 'APPLIED',
         title: 'Application Submitted',
@@ -338,39 +338,71 @@ router.get('/:id', async (req, res) => {
       },
       {
         stage: 'SCREENING',
-        title: 'Application Screening',
-        description: 'Recruiter reviewed your resume and verified key skills.',
-        date: currentIdx >= 1 ? application.updatedAt : null,
-        isCompleted: currentIdx >= 1,
+        title: 'Application Viewed',
+        description: 'Recruiter viewed your application and reviewed your resume.',
+        date: currentIdx >= 1 || currentStatus === 'REJECTED' ? application.updatedAt : null,
+        isCompleted: currentIdx >= 1 || currentStatus === 'REJECTED',
         isCurrent: currentStatus === 'SCREENING'
       },
       {
         stage: 'SHORTLISTED',
-        title: 'Shortlisted for Interview',
+        title: 'Shortlisted',
         description: 'Your profile has been shortlisted by the hiring manager.',
         date: currentIdx >= 2 ? application.updatedAt : null,
         isCompleted: currentIdx >= 2,
         isCurrent: currentStatus === 'SHORTLISTED'
       },
       {
-        stage: 'INTERVIEW',
-        title: 'Interview Scheduled',
-        description: 'Technical evaluation and video interview with the team.',
+        stage: 'WAITING_FOR_RECRUITER_ACTION',
+        title: 'Waiting for Recruiter Action',
+        description: currentStatus === 'REJECTED'
+          ? 'Recruiter completed review and updated your application status.'
+          : currentIdx >= 3
+          ? 'The hiring team has moved your application to the next stage.'
+          : 'Waiting for the hiring team to review your application and take the next action.',
         date: currentIdx >= 3 ? application.updatedAt : null,
-        isCompleted: currentIdx >= 3,
-        isCurrent: currentStatus === 'INTERVIEW'
-      },
-      {
-        stage: 'SELECTED',
-        title: currentStatus === 'REJECTED' ? 'Not Selected' : 'Selected / Offer',
-        description: currentStatus === 'REJECTED' 
-          ? 'Hiring process concluded for this position.' 
-          : 'Congratulations! Final selection offer released.',
-        date: currentIdx >= 4 || currentStatus === 'REJECTED' ? application.updatedAt : null,
-        isCompleted: currentIdx >= 4 || currentStatus === 'REJECTED',
-        isCurrent: currentIdx >= 4 || currentStatus === 'REJECTED'
+        isCompleted: currentIdx >= 3 || currentStatus === 'REJECTED',
+        isCurrent: currentStatus === 'INTERVIEW' || currentStatus === 'SELECTED' || currentStatus === 'HIRED' || currentStatus === 'OFFER'
       }
     ];
+
+    if (currentStatus === 'REJECTED') {
+      timeline.push({
+        stage: 'NOT_SHORTLISTED',
+        title: 'Not Shortlisted',
+        description: 'Your application was not shortlisted for this role.',
+        date: application.updatedAt,
+        isCompleted: true,
+        isCurrent: true
+      });
+    }
+
+    const candUser = application.candidate?.user;
+    const candSkills: string[] = Array.isArray(application.candidate?.skills)
+      ? application.candidate.skills.map((s: any) => s?.name).filter(Boolean)
+      : [];
+    const jobSkills: string[] = Array.isArray(application.job?.skills)
+      ? application.job.skills.map((s: any) => typeof s === 'string' ? s : s?.skill?.name || s?.name).filter(Boolean)
+      : [];
+    const resolvedResume = application.resume || application.candidate?.resumes?.[0] || null;
+    const extended = getCandidateExtendedDetails(candUser, candSkills, application.candidate?.noticePeriod);
+    const isExternal = Boolean(application.job?.id?.startsWith('jobvetta_') || application.job?.id?.startsWith('jv_'));
+    const externalUrl = isExternal
+      ? getVerifiedCareerUrl(application.job?.company?.name, application.job?.company?.website || undefined)
+      : (application.job?.company?.website || null);
+    const salaryRange =
+      application.job?.salaryMin && application.job?.salaryMax
+        ? `₹${application.job.salaryMin.toLocaleString()} - ₹${application.job.salaryMax.toLocaleString()}`
+        : application.job?.salaryMin
+        ? `₹${application.job.salaryMin.toLocaleString()} PA`
+        : 'Competitive / Negotiable';
+
+    const overlapCount = jobSkills.filter(js =>
+      candSkills.some(cs => cs.toLowerCase() === js.toLowerCase())
+    ).length;
+    const atsScore = jobSkills.length > 0 && candSkills.length > 0
+      ? Math.min(98, Math.max(72, Math.round(70 + (overlapCount / jobSkills.length) * 28)))
+      : 92;
 
     return res.status(200).json({
       success: true,
@@ -382,16 +414,54 @@ router.get('/:id', async (req, res) => {
         logo: getCompanyLogo(application.job?.company?.name, application.job?.company?.logo),
         location: application.job?.location || 'Chennai',
         jobType: application.job?.jobType || 'Full-time',
+        workMode: application.job?.workMode || 'Hybrid',
+        salaryRange,
+        isExternal,
+        externalUrl,
         status: currentStatus,
         appliedAt: application.createdAt,
         updatedAt: application.updatedAt,
         timeline,
-        currentStageIndex: currentIdx
+        currentStageIndex: currentIdx,
+        atsScore,
+        resumeUrl: resolvedResume?.fileUrl || null,
+        resumeFileName: resolvedResume?.fileName || null,
+        jobSkills,
+        candidate: {
+          fullName: candUser?.name || '',
+          email: candUser?.email || '',
+          phone: candUser?.phone || '',
+          location: application.candidate?.location || '',
+          workPreference: application.candidate?.workMode || '',
+          noticePeriod: application.candidate?.noticePeriod || '',
+          expectedCTC: application.candidate?.expectedSalary || '',
+          experience: extended?.experience || '',
+          skills: candSkills,
+          keyTechStack: candSkills.join(', '),
+          bio: extended?.bio || '',
+          resumeName: resolvedResume?.fileName || ''
+        }
       }
     });
   } catch (error) {
     console.error('Error fetching application detail:', error);
     return res.status(500).json({ message: 'Error fetching application tracking' });
+  }
+});
+
+// DELETE /api/v1/applications/:id - Withdraw an application
+router.delete('/:id', async (req, res) => {
+  try {
+    const { id } = req.params;
+    const existing = await prisma.application.findUnique({ where: { id } }).catch(() => null);
+    if (!existing) {
+      return res.status(404).json({ message: 'Application not found' });
+    }
+    await prisma.application.delete({ where: { id } });
+    return res.status(200).json({ success: true, message: 'Application withdrawn', id });
+  } catch (error) {
+    console.error('Withdraw application error:', error);
+    return res.status(500).json({ message: 'Failed to withdraw application' });
   }
 });
 
@@ -481,23 +551,17 @@ router.post('/', upload.any(), async (req, res) => {
       return res.status(400).json({ message: 'Job ID is required' });
     }
 
-    // Resolve user from Authorization header or body
+    // Resolve user from Authorization header, userId, or email
+    const tokenUser = decodeOptionalAuthUser(req.headers.authorization);
     let user: any = null;
-    const authHeader = req.headers.authorization;
-    if (authHeader && authHeader.startsWith('Bearer ')) {
-      try {
-        const decoded: any = jwt.verify(authHeader.split(' ')[1], process.env.JWT_SECRET || 'secret');
-        if (decoded?.userId || decoded?.id) {
-          user = await prisma.user.findUnique({ where: { id: decoded.userId || decoded.id } });
-        }
-      } catch {}
+    if (tokenUser?.id) {
+      user = await prisma.user.findUnique({ where: { id: tokenUser.id } });
     }
-
     if (!user && userId) {
       user = await prisma.user.findUnique({ where: { id: String(userId) } });
     }
-    if (!user && email) {
-      user = await prisma.user.findUnique({ where: { email: String(email).toLowerCase().trim() } });
+    if (!user && (email || tokenUser?.email)) {
+      user = await prisma.user.findUnique({ where: { email: String(email || tokenUser?.email).toLowerCase().trim() } });
     }
 
     // Check phone uniqueness before creating/updating to avoid constraint errors
@@ -524,11 +588,8 @@ router.post('/', upload.any(), async (req, res) => {
       });
     }
 
-    if (!user && !userId && !email) {
-      user = await prisma.user.findFirst({
-        where: { role: 'CANDIDATE' },
-        orderBy: { createdAt: 'desc' }
-      });
+    if (!user) {
+      return res.status(401).json({ message: 'Authenticated candidate identity is required to submit an application' });
     }
 
     // Update user basic details if provided
@@ -642,19 +703,19 @@ router.post('/', upload.any(), async (req, res) => {
         });
       }
 
-      let recruiter = await prisma.recruiterProfile.findFirst();
+      let recUser = await prisma.user.findUnique({ where: { email: 'partner.recruiter@jobuffer.com' } });
+      if (!recUser) {
+        recUser = await prisma.user.create({
+          data: {
+            name: 'Hiring Partner',
+            email: 'partner.recruiter@jobuffer.com',
+            role: 'RECRUITER',
+            passwordHash: '$2a$10$eO7oG2N4oR3zI5LwK1gQMeKzWfIuC6g9hY9yL9vX9w7a8b9c0d1e2'
+          }
+        });
+      }
+      let recruiter = await prisma.recruiterProfile.findUnique({ where: { userId: recUser.id } });
       if (!recruiter) {
-        let recUser = await prisma.user.findFirst({ where: { role: 'RECRUITER' } });
-        if (!recUser) {
-          recUser = await prisma.user.create({
-            data: {
-              name: 'Hiring Partner',
-              email: 'partner.recruiter@jobuffer.com',
-              role: 'RECRUITER',
-              passwordHash: '$2a$10$eO7oG2N4oR3zI5LwK1gQMeKzWfIuC6g9hY9yL9vX9w7a8b9c0d1e2'
-            }
-          });
-        }
         recruiter = await prisma.recruiterProfile.create({
           data: {
             userId: recUser.id,
@@ -730,6 +791,8 @@ router.post('/', upload.any(), async (req, res) => {
         ...(primaryResumeId ? { resumeId: primaryResumeId } : {})
       }
     });
+
+    await dispatchApplicationConfirmation(prisma, { jobId, user });
 
     return res.status(201).json({
       success: true,

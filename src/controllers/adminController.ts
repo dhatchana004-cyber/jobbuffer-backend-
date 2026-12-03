@@ -17,7 +17,9 @@ import {
   saveSubscriptionConfig,
   getSubscriptionPayments,
   getRecruiterPricingPlans,
-  getCandidatePricingConfig
+  getCandidatePricingConfig,
+  getPlatformBranding,
+  savePlatformBranding
 } from '../services/subscriptionConfigService';
 
 export const getUsers = async (req: Request, res: Response) => {
@@ -286,6 +288,7 @@ export const getAdminJobs = async (req: Request, res: Response) => {
   try {
     const jobs = await prisma.job.findMany({
       include: {
+        category: { select: { id: true, name: true } },
         company: { select: { id: true, name: true } },
         recruiter: { include: { user: { select: { name: true, email: true } } } },
         _count: {
@@ -298,6 +301,8 @@ export const getAdminJobs = async (req: Request, res: Response) => {
     const formatted = jobs.map(j => ({
       id: j.id,
       title: j.title,
+      category: j.category?.name || null,
+      categoryId: j.categoryId || null,
       company: j.company.name,
       recruiter: j.recruiter?.user?.name || 'Recruiter',
       location: j.location || 'Remote',
@@ -445,9 +450,15 @@ export const updateApplicationStatus = async (req: Request, res: Response) => {
         if (status === 'SHORTLISTED') {
           notifTitle = '🎉 You are Shortlisted!';
           notifMessage = `Congratulations! You have been shortlisted for "${jobTitle}" at ${companyName}.`;
+        } else if (status === 'SCREENING') {
+          notifTitle = '👀 Application Viewed';
+          notifMessage = `Your application for "${jobTitle}" at ${companyName} has been viewed by the hiring team.`;
         } else if (status === 'REJECTED') {
-          notifTitle = 'Application Status Update';
-          notifMessage = `Thank you for your interest in "${jobTitle}" at ${companyName}. The hiring team has updated your application status.`;
+          notifTitle = 'Application Status: Not Shortlisted';
+          notifMessage = `Thank you for your interest in "${jobTitle}" at ${companyName}. Your application was not shortlisted for this role.`;
+        } else if (status === 'APPLIED') {
+          notifTitle = 'Application Status: Applied';
+          notifMessage = `Your application for "${jobTitle}" at ${companyName} is marked as Applied.`;
         }
 
         await (prisma as any).notification.create({
@@ -662,6 +673,39 @@ export const createCategory = async (req: Request, res: Response) => {
   }
 };
 
+export const updateCategory = async (req: Request, res: Response) => {
+  try {
+    const { id } = req.params;
+    const { name } = req.body;
+    if (!name || !name.trim()) {
+      return res.status(400).json({ message: 'Category name is required' });
+    }
+    const updated = await prisma.jobCategory.update({
+      where: { id: String(id) },
+      data: { name: name.trim() }
+    });
+    return res.status(200).json(updated);
+  } catch (error: any) {
+    console.error('Error updating category:', error);
+    return res.status(500).json({ message: error?.code === 'P2002' ? 'A category with this name already exists' : 'Error updating category' });
+  }
+};
+
+export const deleteCategory = async (req: Request, res: Response) => {
+  try {
+    const { id } = req.params;
+    await prisma.job.updateMany({
+      where: { categoryId: String(id) },
+      data: { categoryId: null }
+    });
+    await prisma.jobCategory.delete({ where: { id: String(id) } });
+    return res.status(200).json({ message: 'Category removed successfully' });
+  } catch (error) {
+    console.error('Error deleting category:', error);
+    return res.status(500).json({ message: 'Error deleting category' });
+  }
+};
+
 export const getSkills = async (req: Request, res: Response) => {
   try {
     const skills = await prisma.skill.findMany({
@@ -849,6 +893,10 @@ export const updateUserStatus = async (req: Request, res: Response) => {
 export const deleteUser = async (req: Request, res: Response) => {
   try {
     const id = req.params.id as string;
+    const target = await prisma.user.findUnique({ where: { id }, select: { id: true, role: true } });
+    if (target && target.role === 'ADMIN') {
+      return res.status(403).json({ message: 'System Admin accounts cannot be deleted.' });
+    }
     const result = await permanentlyDeleteUser(id);
     if (!result.success) {
       return res.status(404).json({ message: result.message });
@@ -1012,7 +1060,7 @@ export const dispatchEmailAnnouncement = async (req: Request, res: Response) => 
 
     const users = await prisma.user.findMany({
       where: userWhere,
-      select: { id: true, name: true, email: true }
+      select: { id: true, name: true, email: true, role: true }
     });
 
     if (users.length === 0) {
@@ -1024,13 +1072,22 @@ export const dispatchEmailAnnouncement = async (req: Request, res: Response) => 
 
     // 1. In-App Notifications
     if (shouldSendInApp) {
-      const notifs = users.map(u => ({
-        userId: u.id,
-        title: subject,
-        message: body.substring(0, 200),
-        type: 'SYSTEM',
-        link: '/login'
-      }));
+      const notifs = users.map(u => {
+        const upperRole = String((u as any).role || '').toUpperCase();
+        const roleLink = upperRole === 'RECRUITER'
+          ? '/recruiter/notifications'
+          : upperRole === 'ADMIN'
+            ? '/admin/notifications'
+            : '/(tabs)/home';
+
+        return {
+          userId: u.id,
+          title: subject,
+          message: body.substring(0, 200),
+          type: 'SYSTEM',
+          link: roleLink
+        };
+      });
 
       await (prisma as any).notification.createMany({
         data: notifs
@@ -1315,6 +1372,39 @@ export const getAdminSubscriptionPayments = async (req: Request, res: Response) 
   } catch (error) {
     console.error('Error fetching subscription payments:', error);
     return res.status(500).json({ message: 'Error retrieving payments' });
+  }
+};
+
+export const getAdminBranding = async (_req: Request, res: Response) => {
+  try {
+    return res.status(200).json(getPlatformBranding());
+  } catch (error) {
+    console.error('Error fetching platform branding:', error);
+    return res.status(500).json({ message: 'Error retrieving platform branding' });
+  }
+};
+
+export const updateAdminBranding = async (req: Request, res: Response) => {
+  try {
+    const { logoUrl, platformName, supportEmail } = req.body;
+    if (logoUrl !== undefined && typeof logoUrl === 'string' && logoUrl.length > 3_500_000) {
+      return res.status(400).json({ message: 'Uploaded logo image is too large (max ~2MB).' });
+    }
+    const updated = savePlatformBranding(
+      {
+        ...(logoUrl !== undefined ? { logoUrl } : {}),
+        ...(platformName !== undefined ? { platformName } : {}),
+        ...(supportEmail !== undefined ? { supportEmail } : {})
+      },
+      (req as any).user?.name || 'Admin'
+    );
+    return res.status(200).json({
+      message: 'Platform branding saved successfully.',
+      branding: updated
+    });
+  } catch (error) {
+    console.error('Error updating platform branding:', error);
+    return res.status(500).json({ message: 'Error saving platform branding' });
   }
 };
 

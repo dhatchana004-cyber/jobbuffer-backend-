@@ -448,3 +448,53 @@ export function recordSubscriptionPayment(payment: Omit<SubscriptionPaymentRecor
     throw err;
   }
 }
+
+export interface PlatformBrandingConfig {
+  logoUrl: string;
+  platformName: string;
+  supportEmail: string;
+  updatedAt: string;
+  updatedBy?: string;
+}
+
+const BRANDING_FILE = path.join(process.cwd(), '.platform-branding.json');
+
+const DEFAULT_BRANDING: PlatformBrandingConfig = {
+  logoUrl: '',
+  platformName: 'JoBuffer Portal',
+  supportEmail: 'support@jobuffer.com',
+  updatedAt: new Date().toISOString()
+};
+
+export function getPlatformBranding(): PlatformBrandingConfig {
+  try {
+    if (fs.existsSync(BRANDING_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(BRANDING_FILE, 'utf-8'));
+      return { ...DEFAULT_BRANDING, ...parsed };
+    }
+  } catch (err) {
+    console.error('Error reading platform branding file:', err);
+  }
+  return { ...DEFAULT_BRANDING };
+}
+
+export function savePlatformBranding(
+  updates: Partial<PlatformBrandingConfig>,
+  updatedBy = 'Admin'
+): PlatformBrandingConfig {
+  const current = getPlatformBranding();
+  const next: PlatformBrandingConfig = {
+    ...current,
+    ...(updates.logoUrl !== undefined ? { logoUrl: String(updates.logoUrl) } : {}),
+    ...(updates.platformName !== undefined && updates.platformName.trim()
+      ? { platformName: updates.platformName.trim() }
+      : {}),
+    ...(updates.supportEmail !== undefined && updates.supportEmail.trim()
+      ? { supportEmail: updates.supportEmail.trim() }
+      : {}),
+    updatedAt: new Date().toISOString(),
+    updatedBy
+  };
+  fs.writeFileSync(BRANDING_FILE, JSON.stringify(next, null, 2), 'utf-8');
+  return next;
+}

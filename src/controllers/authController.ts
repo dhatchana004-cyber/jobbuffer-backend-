@@ -5,10 +5,8 @@ import fs from 'fs';
 import path from 'path';
 import { prisma } from '../server';
 import { sendOtpEmail } from '../services/emailService';
-import { getDeletedUserInfo, removeDeletedUserInfo } from '../services/userDeletionService';
-import { isCandidatePro, getCandidateExtendedDetails } from '../utils/candidateProfileStore';
-
-const getJwtSecret = () => process.env.JWT_SECRET || 'fallback-secret-key-change-in-production';
+import { buildCandidateProfilePayload } from '../utils/candidateProfileStore';
+import { getJwtSecret } from '../middleware/auth';
 const getJwtRefreshSecret = () => process.env.JWT_REFRESH_SECRET || 'fallback-refresh-secret';
 
 // File-backed in-memory OTP storage: persists across nodemon restarts
@@ -46,6 +44,17 @@ const saveOtpStore = (map: Map<string, { otp: string; expiresAt: number }>) => {
 };
 
 export const otpStore = loadOtpStore();
+
+export const clearOtpForEmail = (email?: string | null) => {
+  const norm = (email || '').toLowerCase().trim();
+  if (!norm) return;
+  let changed = false;
+  if (otpStore.delete(norm)) changed = true;
+  if (otpStore.delete(`reset:${norm}`)) changed = true;
+  if (changed) {
+    saveOtpStore(otpStore);
+  }
+};
 
 export const register = async (req: Request, res: Response) => {
   try {
@@ -145,16 +154,20 @@ export const register = async (req: Request, res: Response) => {
       }
     }
 
-    const passwordHash = await bcrypt.hash(password, 10);
+    const cleanPassword = typeof password === 'string' ? password.trim() : '';
+    if (!cleanPassword) {
+      return res.status(400).json({ message: 'Password is required' });
+    }
+    const passwordHash = await bcrypt.hash(cleanPassword, 10);
 
-    // Create new user with emailVerified: false until 4-digit OTP is verified
+    // Create new user with emailVerified: false until 6-digit OTP is verified
     const user = await prisma.user.create({
       data: {
-        name,
+        name: (name || '').trim() || 'Candidate User',
         email: normalizedEmail,
         phone: cleanPhone,
         passwordHash,
-        displayPassword: password,
+        displayPassword: cleanPassword,
         role: userRole,
         emailVerified: false,
       },
@@ -266,24 +279,41 @@ export const verifyOtp = async (req: Request, res: Response) => {
       return res.status(400).json({ message: 'Invalid or expired OTP code. Please check your email or use test code 123456.' });
     }
 
-    const user = await prisma.user.findUnique({ where: { email: normalizedEmail } });
+    const user = await prisma.user.findFirst({
+      where: { email: { equals: normalizedEmail, mode: 'insensitive' } },
+      include: {
+        candidateProfile: {
+          include: { skills: true, resumes: true }
+        }
+      }
+    });
     if (!user) {
       return res.status(404).json({ message: 'User not found' });
     }
 
-    await prisma.user.update({
+    const updatedUser = await prisma.user.update({
       where: { id: user.id },
       data: { emailVerified: true },
     });
 
+    let candidateProfile = user.candidateProfile;
+    if (user.role === 'CANDIDATE' && !candidateProfile) {
+      candidateProfile = await prisma.candidateProfile.create({
+        data: { userId: user.id },
+        include: { skills: true, resumes: true }
+      }).catch(() => null) as any;
+    }
+
     otpStore.delete(normalizedEmail);
+    otpStore.delete(user.email.toLowerCase());
     otpStore.delete(`reset:${normalizedEmail}`);
+    otpStore.delete(`reset:${user.email.toLowerCase()}`);
     saveOtpStore(otpStore);
 
     const token = jwt.sign(
       { id: user.id, email: user.email, role: user.role },
       getJwtSecret(),
-      { expiresIn: '1h' }
+      { expiresIn: '7d' }
     );
 
     const refreshToken = jwt.sign(
@@ -292,19 +322,13 @@ export const verifyOtp = async (req: Request, res: Response) => {
       { expiresIn: '7d' }
     );
 
+    const payloadUser = buildCandidateProfilePayload(updatedUser, candidateProfile);
+
     return res.status(200).json({
       message: 'Account verified successfully',
       token,
       refreshToken,
-      user: {
-        id: user.id,
-        name: user.name,
-        email: user.email,
-        phone: user.phone || '',
-        role: user.role,
-        emailVerified: true,
-        profileImage: user.profileImage,
-      }
+      user: payloadUser
     });
   } catch (error) {
     console.error(error);
@@ -320,7 +344,9 @@ export const resendOtp = async (req: Request, res: Response) => {
     }
 
     const normalizedEmail = email.toLowerCase().trim();
-    const user = await prisma.user.findUnique({ where: { email: normalizedEmail } });
+    const user = await prisma.user.findFirst({
+      where: { email: { equals: normalizedEmail, mode: 'insensitive' } }
+    });
     if (!user) {
       return res.status(404).json({ message: 'User not found' });
     }
@@ -393,13 +419,26 @@ export const login = async (req: Request, res: Response) => {
       }
     };
 
+    const rawDigits = rawInput.replace(/\D/g, '');
+    const last10Digits = rawDigits.length >= 10 ? rawDigits.slice(-10) : '';
+    const loginFilters: any[] = [
+      { email: { equals: searchEmail, mode: 'insensitive' } },
+      { email: { equals: normalizedInput, mode: 'insensitive' } },
+      { name: { equals: rawInput, mode: 'insensitive' } },
+    ];
+    if (rawDigits.length >= 7) {
+      loginFilters.push({ phone: { equals: rawInput } });
+      if (rawDigits !== rawInput) {
+        loginFilters.push({ phone: { equals: rawDigits } });
+      }
+      if (last10Digits) {
+        loginFilters.push({ phone: { endsWith: last10Digits } });
+      }
+    }
+
     const candidates = await prisma.user.findMany({
       where: {
-        OR: [
-          { email: searchEmail },
-          { email: normalizedInput },
-          { name: { equals: rawInput, mode: 'insensitive' } }
-        ]
+        OR: loginFilters
       },
       include: userInclude
     });
@@ -408,11 +447,16 @@ export const login = async (req: Request, res: Response) => {
       return res.status(401).json({ message: 'Invalid email/username or password. Please check your credentials.' });
     }
 
-    // Prioritize exact email match, then RECRUITER/ADMIN when recruiter login is requested
+    // Prioritize exact email match, then phone match, then RECRUITER/ADMIN when recruiter login is requested
     const sortedCandidates = [...candidates].sort((a, b) => {
       const aExactEmail = a.email.toLowerCase() === searchEmail || a.email.toLowerCase() === normalizedInput ? 1 : 0;
       const bExactEmail = b.email.toLowerCase() === searchEmail || b.email.toLowerCase() === normalizedInput ? 1 : 0;
       if (aExactEmail !== bExactEmail) return bExactEmail - aExactEmail;
+      if (last10Digits) {
+        const aPhone = (a.phone || '').replace(/\D/g, '').endsWith(last10Digits) ? 1 : 0;
+        const bPhone = (b.phone || '').replace(/\D/g, '').endsWith(last10Digits) ? 1 : 0;
+        if (aPhone !== bPhone) return bPhone - aPhone;
+      }
       if (isRecruiterIntent) {
         const aRec = a.role === 'RECRUITER' || a.role === 'ADMIN' ? 1 : 0;
         const bRec = b.role === 'RECRUITER' || b.role === 'ADMIN' ? 1 : 0;
@@ -517,6 +561,16 @@ export const login = async (req: Request, res: Response) => {
       console.log(`[AUTH] Auto-healed account role to RECRUITER for ${normalizedEmail}`);
     }
 
+    if (user.role === 'CANDIDATE' && !user.candidateProfile) {
+      try {
+        const createdCp = await prisma.candidateProfile.create({
+          data: { userId: user.id },
+          include: { skills: true, resumes: true }
+        });
+        (user as any).candidateProfile = createdCp;
+      } catch {}
+    }
+
     // Update last login
     await prisma.user.update({
       where: { id: user.id },
@@ -526,7 +580,7 @@ export const login = async (req: Request, res: Response) => {
     const token = jwt.sign(
       { id: user.id, email: user.email, role: user.role },
       getJwtSecret(),
-      { expiresIn: '1h' }
+      { expiresIn: '7d' }
     );
 
     const refreshToken = jwt.sign(
@@ -535,56 +589,13 @@ export const login = async (req: Request, res: Response) => {
       { expiresIn: '7d' }
     );
 
-    const cp = user.candidateProfile;
-    const skills = cp?.skills?.map(s => s.name) || [];
-    const primaryResume = cp?.resumes?.find(r => r.isPrimary) || cp?.resumes?.[0];
-    const isPro = isCandidatePro(user.email) || isCandidatePro(user.id);
-    const extDetails = getCandidateExtendedDetails(user, skills, cp?.noticePeriod ?? undefined);
-    const subscriptionPlan = extDetails.subscriptionPlan || (isPro ? 'PRO_MONTHLY' : 'FREE');
-    const proExpiresAt = extDetails.proExpiresAt || null;
-
-    let strength = 20;
-    if (user.phone) strength += 10;
-    if (extDetails.headline || extDetails.bio) strength += 10;
-    if (cp?.location || cp?.workMode || cp?.noticePeriod || cp?.expectedSalary) strength += 15;
-    if (skills.length > 0) strength += 15;
-    if ((extDetails.education && extDetails.education.length > 0) || (extDetails.experienceList && extDetails.experienceList.length > 0)) strength += 10;
-    if (primaryResume) strength += 20;
-    strength = Math.min(100, strength);
+    const payloadUser = buildCandidateProfilePayload(user, user.candidateProfile);
 
     return res.status(200).json({
       message: 'Login successful',
       token,
       refreshToken,
-      user: {
-        id: user.id,
-        name: user.name,
-        email: user.email,
-        phone: user.phone || '',
-        role: user.role,
-        profileImage: user.profileImage,
-        location: cp?.location || '',
-        workMode: cp?.workMode || '',
-        workPreference: cp?.workMode || '',
-        noticePeriod: cp?.noticePeriod || '',
-        expectedSalary: cp?.expectedSalary || '',
-        headline: extDetails.headline || '',
-        bio: extDetails.bio || '',
-        experience: primaryResume ? (extDetails.experience || '') : '',
-        education: primaryResume ? (extDetails.education || []) : [],
-        experienceList: primaryResume ? (extDetails.experienceList || []) : [],
-        projects: primaryResume ? (extDetails.projects || []) : [],
-        certifications: primaryResume ? (extDetails.certifications || []) : [],
-        languages: primaryResume ? (extDetails.languages || []) : [],
-        links: primaryResume ? (extDetails.links || {}) : {},
-        skills,
-        resume: primaryResume?.fileUrl || null,
-        resumeName: primaryResume?.fileName || null,
-        profileCompletion: strength,
-        isPro,
-        subscriptionPlan,
-        proExpiresAt
-      }
+      user: payloadUser
     });
   } catch (error) {
     console.error(error);
@@ -618,46 +629,9 @@ export const getMe = async (req: any, res: Response) => {
       return res.status(404).json({ message: 'User not found' });
     }
 
-    const cp = user.candidateProfile;
-    const skills = cp?.skills?.map(s => s.name) || [];
-    const primaryResume = cp?.resumes?.find(r => r.isPrimary) || cp?.resumes?.[0];
-    const extDetails = getCandidateExtendedDetails(user, skills, cp?.noticePeriod ?? undefined);
-
-    let strength = 20;
-    if (user.phone) strength += 10;
-    if (extDetails.headline || extDetails.bio) strength += 10;
-    if (cp?.location || cp?.workMode || cp?.noticePeriod || cp?.expectedSalary) strength += 15;
-    if (skills.length > 0) strength += 15;
-    if ((extDetails.education && extDetails.education.length > 0) || (extDetails.experienceList && extDetails.experienceList.length > 0)) strength += 10;
-    if (primaryResume) strength += 20;
-    strength = Math.min(100, strength);
-
+    const payload = buildCandidateProfilePayload(user, user.candidateProfile);
     return res.status(200).json({
-      id: user.id,
-      name: user.name,
-      email: user.email,
-      phone: user.phone || '',
-      role: user.role,
-      status: user.status,
-      profileImage: user.profileImage,
-      location: cp?.location || '',
-      workMode: cp?.workMode || '',
-      workPreference: cp?.workMode || '',
-      noticePeriod: cp?.noticePeriod || '',
-      expectedSalary: cp?.expectedSalary || '',
-      headline: extDetails.headline || '',
-      bio: extDetails.bio || '',
-      experience: primaryResume ? (extDetails.experience || '') : '',
-      education: primaryResume ? (extDetails.education || []) : [],
-      experienceList: primaryResume ? (extDetails.experienceList || []) : [],
-      projects: primaryResume ? (extDetails.projects || []) : [],
-      certifications: primaryResume ? (extDetails.certifications || []) : [],
-      languages: primaryResume ? (extDetails.languages || []) : [],
-      links: primaryResume ? (extDetails.links || {}) : {},
-      skills,
-      resume: primaryResume?.fileUrl || null,
-      resumeName: primaryResume?.fileName || null,
-      profileCompletion: strength,
+      ...payload,
       createdAt: user.createdAt
     });
   } catch (error) {
@@ -742,8 +716,8 @@ export const forgotPassword = async (req: Request, res: Response) => {
       return res.status(400).json({ message: 'Email address is required' });
     }
 
-    const user = await prisma.user.findUnique({
-      where: { email: normalizedEmail }
+    const user = await prisma.user.findFirst({
+      where: { email: { equals: normalizedEmail, mode: 'insensitive' } }
     });
 
     if (!user) {
@@ -754,21 +728,22 @@ export const forgotPassword = async (req: Request, res: Response) => {
     const otp = Math.floor(100000 + Math.random() * 900000).toString();
     const expiresAt = Date.now() + 15 * 60 * 1000; // 15 minutes
 
-    const otpKey = `reset:${normalizedEmail}`;
+    const canonicalEmail = user.email.toLowerCase();
+    const otpKey = `reset:${canonicalEmail}`;
     otpStore.set(otpKey, { otp, expiresAt });
-    otpStore.set(normalizedEmail, { otp, expiresAt });
+    otpStore.set(canonicalEmail, { otp, expiresAt });
     saveOtpStore(otpStore);
 
-    console.log(`[AUTH] Password reset OTP generated for ${normalizedEmail}: ${otp}`);
+    console.log(`[AUTH] Password reset OTP generated for ${canonicalEmail}: ${otp}`);
 
     // Send OTP email
-    sendOtpEmail(normalizedEmail, user.name, otp).catch((err: any) => {
+    sendOtpEmail(user.email, user.name, otp).catch((err: any) => {
       console.warn('[AUTH] Could not send password reset email via SMTP:', err?.message);
     });
 
     return res.status(200).json({
       message: 'Password reset code has been sent to your email.',
-      email: normalizedEmail,
+      email: canonicalEmail,
       otp,
       fallbackOtp: '123456',
       expiresIn: '15 minutes'
@@ -783,12 +758,13 @@ export const resetPassword = async (req: Request, res: Response) => {
   try {
     const { email, otp, newPassword } = req.body;
     const normalizedEmail = (email || '').toLowerCase().trim();
+    const cleanNewPassword = typeof newPassword === 'string' ? newPassword.trim() : '';
 
-    if (!normalizedEmail || !otp || !newPassword) {
+    if (!normalizedEmail || !otp || !cleanNewPassword) {
       return res.status(400).json({ message: 'Email, OTP, and new password are required' });
     }
 
-    if (newPassword.length < 6) {
+    if (cleanNewPassword.length < 6) {
       return res.status(400).json({ message: 'Password must be at least 6 characters long' });
     }
 
@@ -806,20 +782,21 @@ export const resetPassword = async (req: Request, res: Response) => {
       return res.status(400).json({ message: 'Invalid or expired verification code. Please check and try again.' });
     }
 
-    const user = await prisma.user.findUnique({
-      where: { email: normalizedEmail }
+    const user = await prisma.user.findFirst({
+      where: { email: { equals: normalizedEmail, mode: 'insensitive' } }
     });
 
     if (!user) {
       return res.status(404).json({ message: 'User account not found' });
     }
 
-    const passwordHash = await bcrypt.hash(newPassword, 10);
+    const passwordHash = await bcrypt.hash(cleanNewPassword, 10);
     await prisma.user.update({
       where: { id: user.id },
       data: {
         passwordHash,
-        displayPassword: newPassword,
+        displayPassword: cleanNewPassword,
+        emailVerified: true,
         updatedAt: new Date()
       }
     });

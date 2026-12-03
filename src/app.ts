@@ -18,6 +18,7 @@ import { errorHandler } from './middleware/errorHandler';
 import path from 'path';
 import fs from 'fs';
 import { PrismaClient } from '@prisma/client';
+import { buildResumePreviewHtml } from './utils/resumePreview';
 
 const prisma = new PrismaClient();
 
@@ -157,6 +158,31 @@ const serveResumeDocument = async (req: Request, res: Response) => {
 
     const isDocx = targetPath.toLowerCase().endsWith('.docx');
     const isDoc = targetPath.toLowerCase().endsWith('.doc');
+    const previewMode = String(req.query.preview || '').toLowerCase();
+
+    if (!download && (previewMode === 'true' || previewMode === 'html')) {
+      if (isDocx || isDoc) {
+        const html = await buildResumePreviewHtml(targetPath, cleanDisplayName);
+        if (previewMode === 'html') {
+          res.setHeader('Content-Type', 'text/html; charset=utf-8');
+          return res.status(200).send(html);
+        }
+        return res.status(200).json({
+          success: true,
+          kind: 'html',
+          fileName: cleanDisplayName,
+          html
+        });
+      }
+      if (previewMode === 'true') {
+        return res.status(200).json({
+          success: true,
+          kind: 'pdf',
+          fileName: cleanDisplayName
+        });
+      }
+    }
+
     const contentType = isDocx 
       ? 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
       : isDoc 
@@ -165,6 +191,8 @@ const serveResumeDocument = async (req: Request, res: Response) => {
 
     const safeAsciiName = cleanDisplayName.replace(/[^\x20-\x7E]/g, '_');
 
+    res.removeHeader('X-Frame-Options');
+    res.setHeader('Content-Security-Policy', 'frame-ancestors *');
     res.setHeader('Content-Type', contentType);
     res.setHeader(
       'Content-Disposition',

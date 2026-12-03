@@ -60,7 +60,7 @@ export interface UnifiedJob {
     name: string;
   } | null;
   isExternal: true;
-  source: 'Jobvetta';
+  source: 'Verified Partner';
   externalUrl: string;
   applyUrl: string;
   daysAgo: number;
@@ -236,10 +236,13 @@ class JobvettaService {
         const raw = fs.readFileSync(CATALOG_FILE, 'utf-8');
         const parsed: CatalogDiskState = JSON.parse(raw);
         if (Array.isArray(parsed?.jobs) && parsed.jobs.length > 0) {
-          this.catalog = parsed.jobs;
+          this.catalog = parsed.jobs.map((j: any) => ({
+            ...j,
+            source: 'Verified Partner'
+          }));
           this.lastSyncedAtMs = Number(parsed.lastSyncedAt) || 0;
           this.syncCycleCount = Number(parsed.syncCycleCount) || 0;
-          console.log(`[JOBVETTA CATALOG] Loaded ${this.catalog.length} cumulative jobs from disk (cycle ${this.syncCycleCount}).`);
+          console.log(`[PARTNER CATALOG] Loaded ${this.catalog.length} cumulative jobs from disk (cycle ${this.syncCycleCount}).`);
           return;
         }
       }
@@ -289,7 +292,13 @@ class JobvettaService {
           let loaded = 0;
           for (const item of parsed) {
             if (item.expiresAt && item.expiresAt > now) {
-              this.cache.set(item.key, item);
+              const sanitizedEntry = {
+                ...item,
+                data: Array.isArray(item.data)
+                  ? item.data.map((j: any) => ({ ...j, source: 'Verified Partner' }))
+                  : []
+              };
+              this.cache.set(item.key, sanitizedEntry);
               loaded++;
             }
           }
@@ -389,6 +398,7 @@ class JobvettaService {
 
     return {
       ...job,
+      source: 'Verified Partner',
       daysAgo,
       freshness,
       postedAt: daysAgo === 0 ? 'Today' : daysAgo === 1 ? '1d ago' : `${daysAgo}d ago`,
@@ -652,7 +662,7 @@ class JobvettaService {
         name: 'Technology & Software'
       },
       isExternal: true,
-      source: 'Jobvetta',
+      source: 'Verified Partner',
       externalUrl: verifiedUrl,
       applyUrl: verifiedUrl,
       daysAgo,

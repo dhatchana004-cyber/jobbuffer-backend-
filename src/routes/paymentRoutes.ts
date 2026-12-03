@@ -23,6 +23,64 @@ const readStore = (filePath: string): any[] => {
   return [];
 };
 
+export interface VerifiedPaymentMatch {
+  id: string;
+  orderId: string;
+  paymentId: string;
+  plan: string;
+  planName?: string;
+  amount: number;
+  userId?: string | null;
+  email?: string | null;
+  status: string;
+  activatedAt?: string;
+  expiresAt?: string;
+}
+
+/**
+ * Look up a verified, unexpired Pro payment transaction in `.payment-history.json`
+ * for the given candidate userId/email and optional paymentId/orderId.
+ */
+export const findActiveVerifiedPayment = (params: {
+  userId?: string | null;
+  email?: string | null;
+  paymentId?: string | null;
+  orderId?: string | null;
+}): VerifiedPaymentMatch | null => {
+  const { userId, email, paymentId, orderId } = params;
+  const transactions = readStore(TRANSACTIONS_STORE_PATH);
+  if (!Array.isArray(transactions) || transactions.length === 0) return null;
+
+  const normEmail = email ? String(email).toLowerCase().trim() : '';
+  const normUserId = userId ? String(userId).trim() : '';
+  const now = Date.now();
+
+  for (let i = transactions.length - 1; i >= 0; i--) {
+    const tx = transactions[i];
+    if (!tx || tx.status !== 'SUCCESS') continue;
+
+    if (tx.expiresAt) {
+      const exp = new Date(tx.expiresAt).getTime();
+      if (Number.isFinite(exp) && exp <= now) continue;
+    }
+
+    if (paymentId && tx.paymentId !== paymentId) continue;
+    if (orderId && tx.orderId !== orderId) continue;
+
+    const txEmail = tx.email ? String(tx.email).toLowerCase().trim() : '';
+    const txUserId = tx.userId ? String(tx.userId).trim() : '';
+    const matchesIdentity =
+      (normUserId && txUserId && txUserId === normUserId) ||
+      (normEmail && txEmail && txEmail === normEmail);
+
+    if (matchesIdentity) {
+      return tx as VerifiedPaymentMatch;
+    }
+  }
+
+  return null;
+};
+
 const writeStore = (filePath: string, data: any) => {
   try {
     fs.writeFileSync(filePath, JSON.stringify(data, null, 2), 'utf-8');
@@ -222,6 +280,10 @@ router.post('/verify', async (req: Request, res: Response) => {
     const planConfig = currentPlans[plan] || currentPlans.PRO_1_MONTH || currentPlans.PRO_MONTHLY;
     const { keySecret, isRealKey } = getRazorpayConfig();
 
+    // Ensure order exists from /create-order before verifying
+    const orders = readStore(ORDERS_STORE_PATH);
+    const matchingOrder = orders.find((o: any) => o.id === razorpay_order_id);
+
     let isValid = false;
 
     if (isRealKey && razorpay_signature) {
@@ -234,10 +296,10 @@ router.post('/verify', async (req: Request, res: Response) => {
 
       isValid = (expectedSignature === razorpay_signature);
     } else {
-      // Sandbox / Test Mode: Automatically verify validly formatted test payment IDs
+      // Sandbox / Test Mode: Require an existing order created via /create-order + valid test payment ID
       isValid = Boolean(
-        razorpay_payment_id.startsWith('pay_') || 
-        razorpay_payment_id.length >= 8
+        matchingOrder &&
+        (razorpay_payment_id.startsWith('pay_') || razorpay_payment_id.length >= 8)
       );
     }
 
@@ -248,14 +310,10 @@ router.post('/verify', async (req: Request, res: Response) => {
       });
     }
 
-    // 1. Activate Pro in Candidate Store for email and userId
-    const targetEmail = email || 'candidate@jobbuffer.com';
-    setCandidatePro(targetEmail, true, plan, planConfig.durationDays);
-    if (userId) {
-      setCandidatePro(userId, true, plan, planConfig.durationDays);
-    }
+    const targetEmail = email || matchingOrder?.email || 'candidate@jobbuffer.com';
+    const targetUserId = userId || matchingOrder?.userId || null;
 
-    // 2. Record successful transaction in audit history
+    // 1. Record successful transaction in audit history first
     const transactions = readStore(TRANSACTIONS_STORE_PATH);
     const newTx = {
       id: `tx_${Date.now()}`,
@@ -266,7 +324,7 @@ router.post('/verify', async (req: Request, res: Response) => {
       planName: planConfig.name,
       amount: planConfig.amount,
       currency: 'INR',
-      userId: userId || null,
+      userId: targetUserId,
       email: targetEmail,
       paymentMethod,
       status: 'SUCCESS',
@@ -275,6 +333,12 @@ router.post('/verify', async (req: Request, res: Response) => {
     };
     transactions.push(newTx);
     writeStore(TRANSACTIONS_STORE_PATH, transactions);
+
+    // 2. Activate Pro in Candidate Store for email and userId
+    setCandidatePro(targetEmail, true, plan, planConfig.durationDays);
+    if (targetUserId) {
+      setCandidatePro(String(targetUserId), true, plan, planConfig.durationDays);
+    }
 
     console.log(`[Payment Success] Activated JoBuffer Pro for ${targetEmail} (${plan}) via ${paymentMethod}`);
 

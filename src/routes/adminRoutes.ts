@@ -13,6 +13,8 @@ import {
   getReports,
   getCategories,
   createCategory,
+  updateCategory,
+  deleteCategory,
   getSkills,
   getInterviews,
   getAdminApplications,
@@ -37,7 +39,9 @@ import {
   remindInterview,
   getAdminSubscriptionConfig,
   updateAdminSubscriptionConfig,
-  getAdminSubscriptionPayments
+  getAdminSubscriptionPayments,
+  getAdminBranding,
+  updateAdminBranding
 } from '../controllers/adminController';
 import { authenticate, authorize } from '../middleware/auth';
 
@@ -82,7 +86,13 @@ router.post('/email-announcements/dispatch', dispatchEmailAnnouncement);
 router.get('/reports', getReports);
 router.get('/categories', getCategories);
 router.post('/categories', createCategory);
+router.patch('/categories/:id', updateCategory);
+router.delete('/categories/:id', deleteCategory);
 router.get('/skills', getSkills);
+
+// Platform Branding & Identity
+router.get('/branding', getAdminBranding);
+router.put('/branding', updateAdminBranding);
 
 // Recruiter PRO Plan Pricing & Monetization Config
 router.get('/subscription-config', getAdminSubscriptionConfig);

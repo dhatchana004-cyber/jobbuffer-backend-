@@ -1,13 +1,32 @@
 import { Router } from 'express';
 import { prisma } from '../server';
-import { sendApplicationReceivedEmail } from '../services/emailService';
+import { dispatchApplicationConfirmation } from '../utils/applicationNotifications';
 import { jobvettaService, getVerifiedCareerUrl, getCompanyLogo } from '../services/jobvettaService';
-import jwt from 'jsonwebtoken';
 import path from 'path';
 import fs from 'fs';
-import { isCandidatePro } from '../utils/candidateProfileStore';
+import {
+  getCandidateExtendedDetails,
+  isCandidatePro,
+  normalizeEducationRecords,
+  saveCandidateProfile
+} from '../utils/candidateProfileStore';
+import { decodeOptionalAuthUser } from '../middleware/auth';
 
 const router = Router();
+
+/**
+ * Normalize Prisma JobSkill join objects or plain strings into clean skill name strings.
+ */
+const normalizeJobSkills = (skills: unknown): string[] => {
+  if (!Array.isArray(skills)) return [];
+  return skills
+    .map((item: any) =>
+      typeof item === 'string'
+        ? item.trim()
+        : String(item?.skill?.name || item?.name || '').trim()
+    )
+    .filter(Boolean);
+};
 
 /**
  * 1. GET /api/jobs & /api/v1/jobs
@@ -35,9 +54,15 @@ router.get('/', async (req, res) => {
     let internalJobs: any[] = [];
     let externalJobs: any[] = [];
 
-    // A. Fetch internal JoBuffer database jobs unless client explicitly wants only Jobvetta
-    if (source === 'ALL' || source === 'INTERNAL' || source === 'JOBUFFER' || source === 'JOBBUFFER' || source === 'ORASSYS') {
-      const whereClause: any = { status: 'PUBLISHED' };
+    // Fetch internal JoBuffer database jobs posted by direct employers
+    if (source === 'ALL' || source === 'INTERNAL' || source === 'DIRECT' || source === 'JOBUFFER' || source === 'JOBBUFFER' || source === 'ORASSYS') {
+      const whereClause: any = {
+        status: 'PUBLISHED',
+        NOT: [
+          { id: { startsWith: 'jobvetta_' } },
+          { id: { startsWith: 'jv_' } }
+        ]
+      };
 
       if (isUrgentFilter) {
         whereClause.isUrgent = true;
@@ -84,30 +109,28 @@ router.get('/', async (req, res) => {
       });
     }
 
-    // B. Fetch live external Jobvetta jobs unless client explicitly wants only internal
-    let cacheMeta: any = { fromCache: false, rateLimitRemaining: 50 };
-    if (source === 'ALL' || source === 'JOBVETTA' || source === 'EXTERNAL') {
+    // Fetch verified partner openings across India with caching and daily sync
+    if (source === 'ALL' || source === 'EXTERNAL' || source === 'PARTNER' || source === 'VERIFIED_PARTNER' || source === 'JOBVETTA') {
       try {
-        const jvResult = await jobvettaService.searchJobs({
+        const extResult = await jobvettaService.searchJobs({
           q: queryText,
           location: locationText,
           days: Number(days) || 60,
           limit: Number(limit) || 1000,
           forceRefresh
         });
-        externalJobs = jvResult.jobs;
-        cacheMeta = {
-          fromCache: jvResult.fromCache,
-          rateLimitRemaining: jvResult.rateLimitRemaining,
-          ttlMinutes: 30
-        };
-      } catch (jvErr: any) {
-        console.warn('[JOBVETTA ROUTE] Failed to retrieve external jobs:', jvErr?.message);
+        externalJobs = (extResult.jobs || [])
+          .filter(j => !isUrgentFilter || Boolean((j as any).isUrgent))
+          .map(j => ({
+            ...j,
+            source: 'Verified Partner'
+          }));
+      } catch (extErr) {
+        console.warn('Partner feed fallback notice:', extErr);
       }
     }
 
-    // C. Combine & sort: Internal postings first, followed by fresh Jobvetta verified jobs
-    // Deduplicate by job ID to guarantee unique keys across all clients
+    // Deduplicate combined direct & partner postings
     const seenJobIds = new Set<string>();
     const combined = [...internalJobs, ...externalJobs].filter(job => {
       const jId = String(job.id || (job as any)._id || '');
@@ -115,17 +138,6 @@ router.get('/', async (req, res) => {
       seenJobIds.add(jId);
       return true;
     });
-
-    const stats = jobvettaService.getStats();
-
-    // Response includes caching & daily sync metadata headers
-    res.setHeader('X-Cache-Engine', 'Jobvetta-Cache-v2-DailySync');
-    res.setHeader('X-Cache-TTL', '1800'); // 30 minutes in seconds
-    res.setHeader('X-From-Cache', String(cacheMeta.fromCache));
-    res.setHeader('X-Catalog-Total', String(stats.totalCatalogJobs));
-    if (stats.lastSyncedAt) {
-      res.setHeader('X-Last-Synced', stats.lastSyncedAt);
-    }
 
     return res.status(200).json(combined);
   } catch (error) {
@@ -136,41 +148,36 @@ router.get('/', async (req, res) => {
 
 /**
  * 2. GET /api/jobs/jobvetta
- * Dedicated Jobvetta endpoint with explicit cache, daily sync, and rate-limit metadata
+ * Unified partner openings endpoint (branded cleanly without vendor naming in UI payloads)
  */
 router.get('/jobvetta', async (req, res) => {
   try {
-    const { q, location, days = 60, limit = 1000, refresh } = req.query;
-    const forceRefresh = refresh === 'true' || refresh === '1';
-
+    const { q, search, location, days = 60, limit = 1000, refresh } = req.query;
     const result = await jobvettaService.searchJobs({
-      q: q as string,
-      location: location as string,
+      q: (q || search || '') as string,
+      location: (location || '') as string,
       days: Number(days) || 60,
       limit: Number(limit) || 1000,
-      forceRefresh
+      forceRefresh: refresh === 'true' || refresh === '1'
     });
-
-    const stats = jobvettaService.getStats();
 
     return res.status(200).json({
       success: true,
-      data: result.jobs,
+      data: (result.jobs || []).map(j => ({ ...j, source: 'Verified Partner' })),
       meta: {
         total: result.totalCount,
-        totalCatalogJobs: stats.totalCatalogJobs,
         fromCache: result.fromCache,
-        ttlMinutes: 30,
         rateLimitRemaining: result.rateLimitRemaining,
-        lastSyncedAt: stats.lastSyncedAt,
-        nextSyncAt: stats.nextSyncAt,
-        syncCycleCount: stats.syncCycleCount,
         timestamp: new Date().toISOString()
       }
     });
-  } catch (error: any) {
-    console.error('Error in Jobvetta dedicated search:', error);
-    return res.status(500).json({ message: 'Error querying Jobvetta API', error: error?.message });
+  } catch (error) {
+    console.error('Error fetching partner openings:', error);
+    return res.status(500).json({
+      success: false,
+      message: 'Failed to fetch openings',
+      data: []
+    });
   }
 });
 
@@ -197,13 +204,13 @@ router.post('/jobvetta/sync', async (req, res) => {
     const syncResult = await jobvettaService.syncDailyJobs(!dueOnly);
     return res.status(200).json({
       message: syncResult.synced
-        ? `Jobvetta daily sync completed (+${syncResult.addedCount} jobs added).`
+        ? `Partner daily sync completed (+${syncResult.addedCount} jobs added).`
         : syncResult.reason,
       ...syncResult
     });
   } catch (error: any) {
-    console.error('Error triggering Jobvetta daily sync:', error);
-    return res.status(500).json({ message: 'Failed to sync Jobvetta jobs', error: error?.message });
+    console.error('Error triggering partner daily sync:', error);
+    return res.status(500).json({ message: 'Failed to sync partner jobs', error: error?.message });
   }
 });
 
@@ -258,22 +265,17 @@ router.get('/:id/application-status', async (req, res) => {
     const jobId = String(rawId || '').trim();
     const { userId, email } = req.query;
 
+    const tokenUser = decodeOptionalAuthUser(req.headers.authorization);
     let user: any = null;
-    const authHeader = req.headers.authorization;
-    if (authHeader && authHeader.startsWith('Bearer ')) {
-      try {
-        const decoded: any = jwt.verify(authHeader.split(' ')[1], process.env.JWT_SECRET || 'secret');
-        if (decoded?.userId || decoded?.id) {
-          user = await prisma.user.findUnique({ where: { id: decoded.userId || decoded.id } });
-        }
-      } catch {}
+    if (tokenUser?.id) {
+      user = await prisma.user.findUnique({ where: { id: tokenUser.id } });
     }
-
     if (!user && userId) {
       user = await prisma.user.findUnique({ where: { id: String(userId) } });
     }
-    if (!user && email) {
-      user = await prisma.user.findUnique({ where: { email: String(email).toLowerCase().trim() } });
+    if (!user && (email || tokenUser?.email)) {
+      const targetEmail = String(email || tokenUser?.email).toLowerCase().trim();
+      user = await prisma.user.findUnique({ where: { email: targetEmail } });
     }
 
     if (!user) {
@@ -314,27 +316,24 @@ router.get('/:id/application-status', async (req, res) => {
 
 /**
  * 7. GET /api/jobs/:id
- * Supports both internal database jobs and Jobvetta jobs
+ * Fetch job details from database or verified partner catalog
  */
 router.get('/:id', async (req, res) => {
   try {
     const rawId = req.params.id;
     const jobId = String(rawId || '').trim();
 
-    // 1. Check if this is a Jobvetta job
     if (jobId.startsWith('jobvetta_') || jobId.startsWith('jv_')) {
-      const jvJob = await jobvettaService.getJobById(jobId);
-      if (jvJob) {
+      const extJob = await jobvettaService.getJobById(jobId);
+      if (extJob) {
         return res.status(200).json({
-          ...jvJob,
-          companyName: jvJob.company?.name || jvJob.company,
-          company: jvJob.company?.name || jvJob.company,
-          companyObj: jvJob.company
+          ...extJob,
+          source: 'Verified Partner'
         });
       }
     }
 
-    // 2. Query internal PostgreSQL database
+    // Query internal PostgreSQL database
     let job = await prisma.job.findUnique({
       where: { id: jobId },
       include: {
@@ -344,7 +343,6 @@ router.get('/:id', async (req, res) => {
       }
     }).catch(() => null);
 
-    // 3. Fallback: try finding by removing prefixes or findFirst
     if (!job) {
       job = await prisma.job.findFirst({
         where: {
@@ -361,27 +359,24 @@ router.get('/:id', async (req, res) => {
       }).catch(() => null);
     }
 
-    // 4. Fallback: check Jobvetta service even if id didn't start with jobvetta_ prefix
     if (!job) {
-      const jvJob = await jobvettaService.getJobById(jobId);
-      if (jvJob) {
+      const extFallback = await jobvettaService.getJobById(jobId);
+      if (extFallback) {
         return res.status(200).json({
-          ...jvJob,
-          companyName: jvJob.company?.name || jvJob.company,
-          company: jvJob.company?.name || jvJob.company,
-          companyObj: jvJob.company
+          ...extFallback,
+          source: 'Verified Partner'
         });
       }
-    }
-
-    if (!job) {
       return res.status(404).json({ message: 'Job not found' });
     }
 
+    const isPartnerRow = job.id.startsWith('jobvetta_') || job.id.startsWith('jv_');
     return res.status(200).json({
       ...job,
-      isExternal: false,
-      source: 'JOBBUFFER'
+      skills: normalizeJobSkills((job as any).skills),
+      isExternal: isPartnerRow,
+      source: isPartnerRow ? 'Verified Partner' : 'JOBBUFFER',
+      externalUrl: isPartnerRow ? getVerifiedCareerUrl(job.company?.name, job.company?.website || undefined) : null
     });
   } catch (error) {
     console.error('Error fetching job details:', error);
@@ -421,22 +416,17 @@ router.post('/:id/apply', async (req, res) => {
     } = req.body;
 
     // Resolve candidate user from JWT or body parameters
+    const tokenUser = decodeOptionalAuthUser(req.headers.authorization);
     let user: any = null;
-    const authHeader = req.headers.authorization;
-    if (authHeader && authHeader.startsWith('Bearer ')) {
-      try {
-        const decoded: any = jwt.verify(authHeader.split(' ')[1], process.env.JWT_SECRET || 'secret');
-        if (decoded?.userId || decoded?.id) {
-          user = await prisma.user.findUnique({ where: { id: decoded.userId || decoded.id } });
-        }
-      } catch {}
+    if (tokenUser?.id) {
+      user = await prisma.user.findUnique({ where: { id: tokenUser.id } });
     }
-
     if (!user && userId) {
       user = await prisma.user.findUnique({ where: { id: String(userId) } });
     }
-    if (!user && email) {
-      user = await prisma.user.findUnique({ where: { email: String(email).toLowerCase().trim() } });
+    if (!user && (email || tokenUser?.email)) {
+      const targetEmail = String(email || tokenUser?.email).toLowerCase().trim();
+      user = await prisma.user.findUnique({ where: { email: targetEmail } });
     }
 
     // Check phone uniqueness before creating/updating to avoid constraint errors
@@ -465,12 +455,8 @@ router.post('/:id/apply', async (req, res) => {
       });
     }
 
-    // Only if absolutely NO identifier was provided, fallback to default candidate
-    if (!user && !userId && !email) {
-      user = await prisma.user.findFirst({
-        where: { role: 'CANDIDATE' },
-        orderBy: { createdAt: 'desc' }
-      });
+    if (!user) {
+      return res.status(401).json({ message: 'Authenticated candidate identity is required to submit an application' });
     }
 
     // Update user basic details if provided
@@ -570,19 +556,19 @@ router.post('/:id/apply', async (req, res) => {
         });
       }
 
-      let recruiter = await prisma.recruiterProfile.findFirst();
+      let recUser = await prisma.user.findUnique({ where: { email: 'partner.recruiter@jobuffer.com' } });
+      if (!recUser) {
+        recUser = await prisma.user.create({
+          data: {
+            name: 'Hiring Partner',
+            email: 'partner.recruiter@jobuffer.com',
+            role: 'RECRUITER',
+            passwordHash: '$2a$10$eO7oG2N4oR3zI5LwK1gQMeKzWfIuC6g9hY9yL9vX9w7a8b9c0d1e2'
+          }
+        });
+      }
+      let recruiter = await prisma.recruiterProfile.findUnique({ where: { userId: recUser.id } });
       if (!recruiter) {
-        let recUser = await prisma.user.findFirst({ where: { role: 'RECRUITER' } });
-        if (!recUser) {
-          recUser = await prisma.user.create({
-            data: {
-              name: 'Hiring Partner',
-              email: 'partner.recruiter@jobuffer.com',
-              role: 'RECRUITER',
-              passwordHash: '$2a$10$eO7oG2N4oR3zI5LwK1gQMeKzWfIuC6g9hY9yL9vX9w7a8b9c0d1e2'
-            }
-          });
-        }
         recruiter = await prisma.recruiterProfile.create({
           data: {
             userId: recUser.id,
@@ -610,7 +596,8 @@ router.post('/:id/apply', async (req, res) => {
         }
       });
 
-      // Upsert Application in database
+      // Upsert Application in database (attaching candidate's primary resume if uploaded)
+      const extPrimaryResumeId = (candidateProfile as any).resumes?.[0]?.id || null;
       const app = await prisma.application.upsert({
         where: {
           jobId_candidateId: {
@@ -618,25 +605,37 @@ router.post('/:id/apply', async (req, res) => {
             candidateId: candidateProfile.id
           }
         },
-        update: { status: 'APPLIED' },
+        update: {
+          status: 'APPLIED',
+          ...(extPrimaryResumeId ? { resumeId: extPrimaryResumeId } : {})
+        },
         create: {
           jobId,
           candidateId: candidateProfile.id,
-          status: 'APPLIED'
+          status: 'APPLIED',
+          ...(extPrimaryResumeId ? { resumeId: extPrimaryResumeId } : {})
         }
       });
 
       const targetUrl = jvJob?.externalUrl || getVerifiedCareerUrl(companyName);
 
+      await dispatchApplicationConfirmation(prisma, {
+        jobId,
+        user,
+        fallbackTitle: jvJob?.title || 'Engineering Role',
+        fallbackCompanyName: companyName,
+        fallbackCompanyId: company.id
+      });
+
       return res.status(200).json({
         success: true,
         isExternal: true,
-        source: 'Jobvetta',
+        source: 'Verified Partner',
         externalUrl: targetUrl,
         redirectUrl: targetUrl,
         message: 'Application recorded and redirecting to official company career portal',
         application: app,
-        job: jvJob
+        job: jvJob ? { ...jvJob, source: 'Verified Partner' } : jvJob
       });
     }
 
@@ -692,6 +691,23 @@ router.post('/:id/apply', async (req, res) => {
       }
     }
 
+    // Persist explicitly provided extended fields (experience, education, bio) without overriding Pro status
+    const extExp = experience || totalExperience;
+    const extBio = bio || summary || coverLetter;
+    const extEdu = education || highestQualification;
+    if (extExp || extBio || extEdu) {
+      const existingExt = getCandidateExtendedDetails(user, rawSkillsList, finalNotice ?? undefined);
+      const updatedExt = {
+        ...existingExt,
+        ...(extExp ? { experience: String(extExp).trim() } : {}),
+        ...(extBio ? { bio: String(extBio).trim() } : {}),
+        ...(extEdu ? { education: normalizeEducationRecords(extEdu) } : {}),
+        manuallyEdited: true,
+      };
+      saveCandidateProfile(user.email, updatedExt);
+      saveCandidateProfile(user.id, updatedExt);
+    }
+
     // Check or create primary Resume only if candidate actually has/provided one
     let primaryResumeId = candidateProfile.resumes?.[0]?.id || null;
     if (!primaryResumeId && (resumeUrl || resumeName)) {
@@ -732,37 +748,8 @@ router.post('/:id/apply', async (req, res) => {
       }
     });
 
-    // Fetch Job & Company metadata for personalized confirmation
-    try {
-      const jobDetails = await prisma.job.findUnique({
-        where: { id: jobId },
-        include: { company: true }
-      });
-
-      const companyName = jobDetails?.company?.name || 'Recruiter Company';
-      const jobTitle = jobDetails?.title || 'Open Position';
-
-      // 1. Create candidate in-app notification
-      await (prisma as any).notification.create({
-        data: {
-          userId: user.id,
-          title: 'Application Received',
-          message: `Your application for "${jobTitle}" at ${companyName} has been received.`,
-          type: 'APPLICATION',
-          link: '/(tabs)/applications'
-        }
-      });
-
-      // 2. Dispatch automated application received confirmation email (using company's custom template)
-      if (user.email) {
-        const companyId = jobDetails?.companyId || jobDetails?.company?.id;
-        sendApplicationReceivedEmail(user.email, user.name, jobTitle, companyName, companyId).catch(emailErr => {
-          console.warn('[EMAIL] Application confirmation delivery error:', emailErr?.message);
-        });
-      }
-    } catch (confErr: any) {
-      console.warn('Confirmation trigger error:', confErr?.message);
-    }
+    // Create candidate in-app notification and dispatch confirmation email
+    await dispatchApplicationConfirmation(prisma, { jobId, user });
 
     console.log(`[JOB APPLY] Job ${jobId} applied by candidate ${candidateProfile.id} (${user.name})`);
     return res.status(201).json({ message: 'Application submitted successfully', application: app });
