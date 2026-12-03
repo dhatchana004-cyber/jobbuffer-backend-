@@ -152,7 +152,9 @@ export const getCandidates = async (req: Request, res: Response) => {
         hasResume,
         resumeUrl,
         resumeFileName,
-        applications: c._count.applications
+        applications: c._count.applications,
+        createdAt: c.user.createdAt,
+        joined: c.user.createdAt ? new Date(c.user.createdAt).toLocaleDateString() : 'N/A'
       };
     });
     return res.status(200).json(formatted);
