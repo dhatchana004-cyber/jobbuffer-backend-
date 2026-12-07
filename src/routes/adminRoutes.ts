@@ -44,6 +44,7 @@ import {
   updateAdminBranding
 } from '../controllers/adminController';
 import { authenticate, authorize } from '../middleware/auth';
+import { orasisService } from '../services/orasisService';
 
 const router = Router();
 
@@ -98,6 +99,43 @@ router.put('/branding', updateAdminBranding);
 router.get('/subscription-config', getAdminSubscriptionConfig);
 router.put('/subscription-config', updateAdminSubscriptionConfig);
 router.get('/subscription-payments', getAdminSubscriptionPayments);
+
+// ORASIS Read-Only S2S Integration Endpoints (Admin Only)
+router.get('/orasis/overview', async (req, res) => {
+  const forceRefresh = req.query.refresh === 'true' || req.query.refresh === '1';
+  const overview = await orasisService.getOverview(forceRefresh);
+  return res.status(200).json(overview);
+});
+
+router.get('/orasis/candidates', async (req, res) => {
+  const result = await orasisService.getCandidates({
+    page: Number(req.query.page) || 1,
+    limit: Number(req.query.limit) || 50,
+    search: typeof req.query.search === 'string' ? req.query.search : '',
+    forceRefresh: req.query.refresh === 'true' || req.query.refresh === '1'
+  });
+  return res.status(200).json(result);
+});
+
+router.get('/orasis/jobs', async (req, res) => {
+  const result = await orasisService.getJobs({
+    page: Number(req.query.page) || 1,
+    limit: Number(req.query.limit) || 50,
+    search: typeof req.query.search === 'string' ? req.query.search : '',
+    forceRefresh: req.query.refresh === 'true' || req.query.refresh === '1'
+  });
+  return res.status(200).json(result);
+});
+
+router.get('/orasis/applications', async (req, res) => {
+  const result = await orasisService.getApplications({
+    page: Number(req.query.page) || 1,
+    limit: Number(req.query.limit) || 50,
+    search: typeof req.query.search === 'string' ? req.query.search : '',
+    forceRefresh: req.query.refresh === 'true' || req.query.refresh === '1'
+  });
+  return res.status(200).json(result);
+});
 
 export default router;
 
