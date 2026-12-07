@@ -25,12 +25,11 @@ function getRecruiterPortalUrl(): string {
 }
 
 function getCandidatePortalUrl(): string {
-  if (process.env.CANDIDATE_FRONTEND_URL) {
-    return process.env.CANDIDATE_FRONTEND_URL.replace(/\/+$/, '');
+  const configured = (process.env.CANDIDATE_FRONTEND_URL || '').trim();
+  if (configured && !configured.includes('localhost') && !configured.includes('127.0.0.1')) {
+    return configured.replace(/\/+$/, '');
   }
-  return process.env.NODE_ENV === 'production'
-    ? 'https://candidate.jobuffer.com'
-    : 'http://localhost:5174';
+  return 'https://jobuffer.com';
 }
 
 /**

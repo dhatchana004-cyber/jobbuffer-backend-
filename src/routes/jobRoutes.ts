@@ -35,12 +35,12 @@ const normalizeJobSkills = (skills: unknown): string[] => {
  */
 router.get('/', async (req, res) => {
   try {
-    const { 
-      q, 
-      search, 
-      location, 
-      source = 'ALL', 
-      days = 60, 
+    const {
+      q,
+      search,
+      location,
+      source = 'ALL',
+      days = 60,
       limit = 1000,
       refresh,
       urgent
@@ -86,19 +86,24 @@ router.get('/', async (req, res) => {
           company: {
             select: { id: true, name: true, logo: true, headquarters: true, website: true }
           },
-          category: true
+          category: true,
+          skills: {
+            include: { skill: true }
+          }
         },
         orderBy: { createdAt: 'desc' }
       });
 
       internalJobs = dbJobs.map((j) => {
         const resolvedLogo = getCompanyLogo(j.company?.name || (j as any).department, j.company?.logo);
+        const finalLogo = compactCompanyLogo(resolvedLogo, j.company?.id);
         return {
           ...j,
-          logo: resolvedLogo,
+          skills: normalizeJobSkills((j as any).skills),
+          logo: finalLogo,
           company: {
             ...j.company,
-            logo: resolvedLogo
+            logo: finalLogo
           },
           isUrgent: Boolean((j as any).isUrgent),
           isExternal: false,
@@ -139,7 +144,8 @@ router.get('/', async (req, res) => {
       return true;
     });
 
-    return res.status(200).json(combined);
+    const diversified = interleaveJobsByCompany(combined);
+    return res.status(200).json(diversified);
   } catch (error) {
     console.error('Error fetching jobs:', error);
     return res.status(500).json({ message: 'Error fetching jobs' });
@@ -254,6 +260,80 @@ const handleExternalRedirect = async (req: any, res: any) => {
 
 router.get('/jobvetta/redirect/:id', handleExternalRedirect);
 router.get('/external/:id/apply', handleExternalRedirect);
+
+function compactCompanyLogo(logo: string | null | undefined, companyId?: string | null): string | null {
+  if (!logo || typeof logo !== 'string') return null;
+  if (logo.startsWith('data:image/') && logo.length > 2048 && companyId) {
+    return `/api/jobs/company-logo/${companyId}`;
+  }
+  return logo;
+}
+
+function interleaveJobsByCompany(jobs: any[]): any[] {
+  if (!Array.isArray(jobs) || jobs.length <= 1) return jobs;
+  const buckets = new Map<string, any[]>();
+  for (const job of jobs) {
+    const rawCompany = String(job?.company?.name || job?.companyName || 'company').trim().toLowerCase();
+    const key = rawCompany || 'company';
+    if (!buckets.has(key)) buckets.set(key, []);
+    buckets.get(key)!.push(job);
+  }
+  const orderedBuckets = Array.from(buckets.values());
+  const result: any[] = [];
+  let round = 0;
+  let pushed = true;
+  while (pushed) {
+    pushed = false;
+    for (const bucket of orderedBuckets) {
+      if (round < bucket.length) {
+        result.push(bucket[round]);
+        pushed = true;
+      }
+    }
+    round++;
+  }
+  return result;
+}
+
+/**
+ * 5b. GET /api/jobs/company-logo/:companyId
+ * Streams binary company logos so GET /api/jobs never embeds multi-MB base64 strings.
+ */
+router.get('/company-logo/:companyId', async (req, res) => {
+  try {
+    const { companyId } = req.params;
+    const company = await prisma.company.findUnique({
+      where: { id: companyId },
+      select: { logo: true }
+    });
+
+    const rawLogo = company?.logo;
+    if (!rawLogo) {
+      return res.status(404).end();
+    }
+
+    if (rawLogo.startsWith('data:')) {
+      const markerIdx = rawLogo.indexOf(';base64,');
+      if (markerIdx !== -1) {
+        const mimeType = rawLogo.slice(5, markerIdx) || 'image/png';
+        const base64Body = rawLogo.slice(markerIdx + 8);
+        const buffer = Buffer.from(base64Body, 'base64');
+        res.setHeader('Content-Type', mimeType);
+        res.setHeader('Cache-Control', 'public, max-age=86400');
+        return res.status(200).send(buffer);
+      }
+    }
+
+    if (rawLogo.startsWith('http://') || rawLogo.startsWith('https://')) {
+      return res.redirect(302, rawLogo);
+    }
+
+    return res.status(404).end();
+  } catch (error) {
+    console.error('Error serving company logo:', error);
+    return res.status(500).end();
+  }
+});
 
 /**
  * 6. GET /api/jobs/:id/application-status
@@ -389,30 +469,30 @@ router.post('/:id/apply', async (req, res) => {
     const rawId = req.params.id;
     const jobId = String(rawId || '').trim();
 
-    const { 
-      userId, 
-      email, 
-      fullName, 
-      name, 
-      phone, 
-      location, 
+    const {
+      userId,
+      email,
+      fullName,
+      name,
+      phone,
+      location,
       currentLocation,
-      workMode, 
+      workMode,
       workPreference,
-      noticePeriod, 
-      expectedSalary, 
+      noticePeriod,
+      expectedSalary,
       expectedCTC,
-      skills, 
+      skills,
       keyTechStack,
-      experience, 
+      experience,
       totalExperience,
       education,
       highestQualification,
-      bio, 
-      summary, 
+      bio,
+      summary,
       coverLetter,
-      resumeUrl, 
-      resumeName 
+      resumeUrl,
+      resumeName
     } = req.body;
 
     // Resolve candidate user from JWT or body parameters
@@ -437,7 +517,7 @@ router.post('/:id/apply', async (req, res) => {
         if (!existingPhoneUser || existingPhoneUser.id === user?.id) {
           safePhone = String(phone);
         }
-      } catch {}
+      } catch { }
     }
 
     // If an email was provided but no user exists yet with that email, create the candidate user for that email!
@@ -736,7 +816,7 @@ router.post('/:id/apply', async (req, res) => {
           candidateId: candidateProfile.id
         }
       },
-      update: { 
+      update: {
         status: 'APPLIED',
         ...(primaryResumeId ? { resumeId: primaryResumeId } : {})
       },

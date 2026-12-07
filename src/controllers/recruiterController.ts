@@ -107,6 +107,58 @@ export const getJobs = async (req: any, res: Response) => {
   }
 };
 
+async function resolveJobCompanyId(
+  profile: any,
+  input: { companyName?: string; companyLogo?: string; companyWebsite?: string },
+  fallbackCompanyId?: string | null
+): Promise<string | null> {
+  const requestedName = input.companyName?.trim();
+  const currentProfileName = profile?.company?.name?.trim();
+  const nextLogo = input.companyLogo !== undefined ? (input.companyLogo?.trim() || null) : undefined;
+  const nextWebsite = input.companyWebsite !== undefined ? (input.companyWebsite?.trim() || null) : undefined;
+
+  // Different company name than recruiter profile's primary company -> lookup or create dedicated Company record
+  if (requestedName && (!currentProfileName || requestedName.toLowerCase() !== currentProfileName.toLowerCase())) {
+    const existing = await prisma.company.findFirst({
+      where: { name: { equals: requestedName, mode: 'insensitive' } }
+    });
+    if (existing) {
+      if ((nextLogo !== undefined && nextLogo !== existing.logo) || (nextWebsite !== undefined && nextWebsite !== existing.website)) {
+        await prisma.company.update({
+          where: { id: existing.id },
+          data: {
+            ...(nextLogo !== undefined ? { logo: nextLogo } : {}),
+            ...(nextWebsite !== undefined ? { website: nextWebsite } : {})
+          }
+        });
+      }
+      return existing.id;
+    }
+
+    const created = await prisma.company.create({
+      data: {
+        name: requestedName,
+        logo: nextLogo ?? null,
+        website: nextWebsite ?? null
+      }
+    });
+    return created.id;
+  }
+
+  // Same company name (or omitted): reuse existing companyId; only update logo/website if explicitly supplied
+  const targetId = fallbackCompanyId || profile?.companyId || null;
+  if (targetId && (nextLogo !== undefined || nextWebsite !== undefined)) {
+    await prisma.company.update({
+      where: { id: targetId },
+      data: {
+        ...(nextLogo !== undefined ? { logo: nextLogo } : {}),
+        ...(nextWebsite !== undefined ? { website: nextWebsite } : {})
+      }
+    });
+  }
+  return targetId;
+}
+
 export const createJob = async (req: any, res: Response) => {
   try {
     const userId = req.user?.id;
@@ -193,15 +245,12 @@ export const createJob = async (req: any, res: Response) => {
         data: { companyId: createdCompany.id }
       });
     } else {
-      // Recruiter already has a company: update its profile with the specified name/logo/website
-      await prisma.company.update({
-        where: { id: companyId },
-        data: {
-          name: finalCompanyName,
-          ...(companyLogo !== undefined ? { logo: companyLogo?.trim() || null } : {}),
-          ...(companyWebsite !== undefined ? { website: companyWebsite?.trim() || null } : {})
-        }
-      });
+      // Resolve or create distinct company without overwriting other jobs' company names/logos
+      companyId = await resolveJobCompanyId(
+        profile,
+        { companyName: finalCompanyName, companyLogo, companyWebsite },
+        companyId
+      );
     }
 
     // Handle job category if provided
@@ -415,16 +464,13 @@ export const updateJob = async (req: any, res: Response) => {
       companyWebsite
     } = req.body;
 
-    if (profile.companyId && (companyName !== undefined || companyLogo !== undefined || companyWebsite !== undefined)) {
-      const updatedCompanyName = companyName?.trim() || profile.company?.name || 'My Company';
-      await prisma.company.update({
-        where: { id: profile.companyId },
-        data: {
-          name: updatedCompanyName,
-          ...(companyLogo !== undefined ? { logo: companyLogo?.trim() || null } : {}),
-          ...(companyWebsite !== undefined ? { website: companyWebsite?.trim() || null } : {})
-        }
-      });
+    let resolvedCompanyId: string | null = existingJob.companyId || profile.companyId || null;
+    if (companyName !== undefined || companyLogo !== undefined || companyWebsite !== undefined) {
+      resolvedCompanyId = await resolveJobCompanyId(
+        profile,
+        { companyName, companyLogo, companyWebsite },
+        existingJob.companyId || profile.companyId
+      );
     }
 
     let categoryId: string | undefined = existingJob.categoryId || undefined;
@@ -475,7 +521,8 @@ export const updateJob = async (req: any, res: Response) => {
         applicationDeadline: parsedDeadline,
         isUrgent: isUrgent !== undefined ? Boolean(isUrgent) : existingJob.isUrgent,
         status: nextStatus as any,
-        categoryId
+        categoryId,
+        ...(resolvedCompanyId ? { companyId: resolvedCompanyId } : {})
       }
     });
 
@@ -1982,7 +2029,12 @@ export const testSendRecruiterEmailTemplate = async (req: any, res: Response) =>
 
     let result;
     if (customSubject && customBody) {
-      const candidatePortal = (process.env.CANDIDATE_FRONTEND_URL || 'http://localhost:5174').replace(/\/+$/, '');
+      const configuredPortal = (process.env.CANDIDATE_FRONTEND_URL || '').trim();
+      const candidatePortal = (
+        configuredPortal && !configuredPortal.includes('localhost') && !configuredPortal.includes('127.0.0.1')
+          ? configuredPortal
+          : 'https://jobuffer.com'
+      ).replace(/\/+$/, '');
       const sampleVars: Record<string, string> = {
         '{candidate_name}': 'Sample Candidate',
         '{job_title}': 'Senior Software Engineer',

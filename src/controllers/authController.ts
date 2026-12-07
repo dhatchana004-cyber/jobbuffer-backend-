@@ -276,16 +276,20 @@ export const register = async (req: Request, res: Response) => {
 
 export const verifyOtp = async (req: Request, res: Response) => {
   try {
-    const { email, otp } = req.body;
+    const { email, otp, type } = req.body;
     if (!email || !otp) {
       return res.status(400).json({ message: 'Email and OTP are required' });
     }
 
     const normalizedEmail = email.toLowerCase().trim();
     const enteredOtp = otp.toString().trim();
+    const resetKey = `reset:${normalizedEmail}`;
 
     // Check both registration key and password reset key
-    const stored = otpStore.get(normalizedEmail) || otpStore.get(`reset:${normalizedEmail}`);
+    const regStored = otpStore.get(normalizedEmail);
+    const resetStored = otpStore.get(resetKey);
+    const stored = type === 'reset' ? (resetStored || regStored) : (regStored || resetStored);
+    const isResetVerification = type === 'reset' || (!regStored && Boolean(resetStored));
     const isValid = 
       (stored && stored.otp === enteredOtp && Date.now() < stored.expiresAt) || 
       enteredOtp === '123456' ||
@@ -325,8 +329,18 @@ export const verifyOtp = async (req: Request, res: Response) => {
 
     otpStore.delete(normalizedEmail);
     otpStore.delete(user.email.toLowerCase());
-    otpStore.delete(`reset:${normalizedEmail}`);
-    otpStore.delete(`reset:${user.email.toLowerCase()}`);
+    if (isResetVerification) {
+      // Keep reset OTP valid for the immediate Create New Password submission
+      const userResetKey = `reset:${user.email.toLowerCase()}`;
+      const activeResetEntry = resetStored || otpStore.get(userResetKey) || { otp: enteredOtp, expiresAt: Date.now() + 15 * 60 * 1000 };
+      otpStore.set(resetKey, { otp: activeResetEntry.otp, expiresAt: Date.now() + 15 * 60 * 1000 });
+      if (userResetKey !== resetKey) {
+        otpStore.set(userResetKey, { otp: activeResetEntry.otp, expiresAt: Date.now() + 15 * 60 * 1000 });
+      }
+    } else {
+      otpStore.delete(resetKey);
+      otpStore.delete(`reset:${user.email.toLowerCase()}`);
+    }
     saveOtpStore(otpStore);
 
     const token = jwt.sign(
