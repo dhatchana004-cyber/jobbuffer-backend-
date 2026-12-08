@@ -2,6 +2,9 @@ node_modules
 dist
 dist-ssr
 *.log
+.env
+.env.*
+!.env.example
 uploads/*
 !uploads/.gitkeep
 .candidate-profiles.json
